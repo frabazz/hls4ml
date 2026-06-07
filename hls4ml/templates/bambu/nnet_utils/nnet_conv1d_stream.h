@@ -35,8 +35,8 @@ void conv_1d_encoded_cl(hls::stream<data_T> &data, hls::stream<res_T> &res,
         //#pragma HLS STREAM variable=data_window[i_out] depth=win_depth
     }
 
-    const ap_uint<CONFIG_T::filt_width>(&pixels)[CONFIG_T::min_width] = CONFIG_T::pixels;
-    #pragma HLS ARRAY_PARTITION variable=pixels complete
+    // BAMBU_TODO: enable once bambu can partition global tables of ap_* types, it rejects the cast clang puts on them
+    //! #pragma HLS ARRAY_PARTITION variable=CONFIG_T::pixels complete
 
     res_T res_pack;
     PRAGMA_DATA_PACK(res_pack)
