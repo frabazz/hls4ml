@@ -239,6 +239,8 @@ padds_options = ['same', 'valid']
         ('Vitis', 'Latency'),
         ('Altera', 'Resource'),
         ('XLS', 'Latency'),
+        ('Bambu', 'Resource'),
+        ('Bambu', 'Latency'),
     ],
 )
 @pytest.mark.parametrize('io_type', ['io_parallel', 'io_stream'])
@@ -390,7 +392,7 @@ def test_conv_resource_reuse_factor_io_parallel(test_case_id, conv, input_shape,
 
 
 # Currently only Vivado and Vitis is supported for io_stream.
-@pytest.mark.parametrize('backend', ['Vivado', 'Vitis'])
+@pytest.mark.parametrize('backend', ['Vivado', 'Vitis', 'Bambu'])
 @pytest.mark.parametrize('io_type', ['io_stream'])
 def test_depthwise2d(test_case_id, backend, io_type, synthesis_config):
     """
@@ -422,7 +424,7 @@ def test_depthwise2d(test_case_id, backend, io_type, synthesis_config):
 
 
 # Currently only Vivado and Vitis is supported for io_stream.
-@pytest.mark.parametrize('backend', ['Vivado', 'Vitis'])
+@pytest.mark.parametrize('backend', ['Vivado', 'Vitis', 'Bambu'])
 @pytest.mark.parametrize('io_type', ['io_stream'])
 def test_depthwise1d(test_case_id, backend, io_type, synthesis_config):
     """
