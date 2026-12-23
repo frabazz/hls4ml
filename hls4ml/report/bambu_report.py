@@ -2,13 +2,26 @@ import glob
 import os
 import xml.etree.ElementTree as ET
 
-from hls4ml.report.vivado_report import (
-    _parse_csim_results,
-    _parse_implementation_report,
-    _parse_power_report,
-    _parse_rtl_cosim_results,
-    _parse_timing_report,
-)
+from hls4ml.report.vivado_report import _parse_vivado_power, _parse_vivado_timing_summary
+
+
+def _parse_sim_results(path):
+    """Read the outputs of a simulation, one sample per line."""
+    with open(path) as f:
+        return [line.split() for line in f]
+
+
+def _parse_hierarchical_utilization(path):
+    """Read the resources of the top module from a hierarchical utilization report without percentages."""
+    names = ['TotLUTs', 'LogicLUTs', 'LUTRAMs', 'SRLs', 'FFs', 'RAMB36s', 'RAMB18s']
+    with open(path) as f:
+        for line in f:
+            if '(top)' in line:
+                values = [int(cell) for cell in line.replace('|', '').split()[2:]]
+                # The URAM column is only there for the devices that have them
+                names += ['URAMs', 'DSPs'] if len(values) == 9 else ['DSPs']
+                return dict(zip(names, values))
+    return None
 
 
 def _coerce_value(raw):
@@ -110,13 +123,10 @@ def parse_bambu_report(hls_dir, part_family):
     result = {}
 
     # Parse CSim and Cosim
-    csim_results = _parse_csim_results(hls_dir)
-    if csim_results is not None:
-        result['CSimResults'] = csim_results
-
-    cosim_results = _parse_rtl_cosim_results(hls_dir)
-    if cosim_results is not None:
-        result['CosimResults'] = cosim_results
+    for key, log in (('CSimResults', 'csim_results.log'), ('CosimResults', 'rtl_cosim_results.log')):
+        path = os.path.join(hls_dir, 'tb_data', log)
+        if os.path.isfile(path):
+            result[key] = _parse_sim_results(path)
 
     # Parse metrics reported by Bambu
     pattern = os.path.join(hls_dir, 'bambu_results*.xml')
@@ -127,22 +137,17 @@ def parse_bambu_report(hls_dir, part_family):
 
     # Parse Vivado reports if target is from Xilinx
     if part_family == 'Xilinx':
-        implementation_report = _parse_implementation_report(hls_dir, is_vivado_accelerator=False, percentage_columns=False)
-        if implementation_report is not None:
-            result['ImplementationReport'] = implementation_report
-        else:
-            print('Implementation report not found.')
-
-        timing_report = _parse_timing_report(hls_dir, is_vivado_accelerator=False)
-        if timing_report is not None:
-            result['TimingReport'] = timing_report
-        else:
-            print('Timing report not found.')
-
-        power_report = _parse_power_report(hls_dir, is_vivado_accelerator=False)
-        if power_report is not None:
-            result['PowerReport'] = power_report
-        else:
-            print('Power report not found.')
+        vivado_reports = (
+            ('ImplementationReport', 'post_route_util_hier.rpt', _parse_hierarchical_utilization),
+            ('TimingReport', 'post_route_timing_summary.rpt', _parse_vivado_timing_summary),
+            ('PowerReport', 'post_route_power.rpt', _parse_vivado_power),
+        )
+        for key, rpt, parse in vivado_reports:
+            path = os.path.join(hls_dir, 'vivado_reports', rpt)
+            report = parse(path) if os.path.isfile(path) else None
+            if report:
+                result[key] = report
+            else:
+                print(f'{key} not found.')
 
     return result

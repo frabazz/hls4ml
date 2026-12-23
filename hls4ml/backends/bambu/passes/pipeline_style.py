@@ -94,8 +94,6 @@ class SetPipelineStyle(ModelOptimizerPass):
 
     def _validate_hls_config(self, model):
         if model.config.pipeline_style.lower() == 'pipeline':
-            if model.config.model_compression:
-                print('WARNING: Compression enabled while pipeline style set to "pipeline".')
             if model.config.model_strategy.lower() == 'resource':
                 print(
                     'WARNING: Model strategy "Resource" will lead to bad QoR in combination '
@@ -117,15 +115,3 @@ class SetPipelineStyle(ModelOptimizerPass):
                         layer_name
                     )
                 )
-
-        for layer_type, compression in model.config.layer_type_compression.items():
-            if compression and model.config.pipeline_style.lower() == 'pipeline':
-                print(
-                    'WARNING: Compression enabled for layer type {}, while pipeline style set to "pipeline".'.format(
-                        layer_type
-                    )
-                )
-
-        for layer_name, compression in model.config.layer_name_compression.items():
-            if compression and model.config.pipeline_style.lower() == 'pipeline':
-                print(f'WARNING: Compression enabled for layer {layer_name}, while pipeline style set to "pipeline".')

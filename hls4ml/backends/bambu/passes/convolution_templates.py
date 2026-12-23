@@ -81,6 +81,7 @@ class Conv1DConfigTemplate(LayerConfigTemplate):
 
     def format(self, node):
         params = self._default_config_params(node)
+        params['implementation'] = node.get_attr('conv_implementation').lower()
         params['dilation'] = node.get_attr('dilation', 1)
         params['nzeros'] = node.get_weights('weight').nzeros
 
@@ -267,6 +268,7 @@ class Conv2DConfigTemplate(LayerConfigTemplate):
 
     def format(self, node):
         params = self._default_config_params(node)
+        params['implementation'] = node.get_attr('conv_implementation').lower()
         params['dilation'] = node.get_attr('dilation', 1)
         params['nzeros'] = node.get_weights('weight').nzeros
 
@@ -421,6 +423,7 @@ class SeparableConv1DConfigTemplate(LayerConfigTemplate):
 
         # Depthwise config
         params = self._default_config_params(node)
+        params['implementation'] = node.get_attr('conv_implementation').lower()
         # Override bias and bias_t since these are zeros in depthwise step of SepConv1D
         params['bias'] = params['zero_bias']
         params['bias_t'] = params['zero_bias_t']
@@ -463,6 +466,7 @@ class SeparableConv1DConfigTemplate(LayerConfigTemplate):
 
         # Pointwise config
         params = self._default_config_params(node)
+        params['implementation'] = node.get_attr('conv_implementation').lower()
         if node.get_attr('data_format') == 'channels_last':
             params['in_width'] = node.get_output_variable().shape[0]
         else:
@@ -559,6 +563,7 @@ class SeparableConv2DConfigTemplate(LayerConfigTemplate):
 
         # Depthwise config
         params = self._default_config_params(node)
+        params['implementation'] = node.get_attr('conv_implementation').lower()
         # Override bias and bias_t since these are zeros in depthwise step of SepConv2D
         params['bias'] = params['zero_bias']
         params['bias_t'] = params['zero_bias_t']
@@ -604,6 +609,7 @@ class SeparableConv2DConfigTemplate(LayerConfigTemplate):
 
         # Pointwise config
         params = self._default_config_params(node)
+        params['implementation'] = node.get_attr('conv_implementation').lower()
         if node.get_attr('data_format') == 'channels_last':
             params['in_height'] = node.get_output_variable().shape[0]
             params['in_width'] = node.get_output_variable().shape[1]

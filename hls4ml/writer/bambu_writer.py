@@ -198,11 +198,7 @@ class BambuWriter(Writer):
         out += f'{indent}if (!loaded_weights) {{\n'
         for layer in model.get_layers():
             for w in layer.get_weights():
-                if w.weight_class == 'CompressedWeightVariable':
-                    out += indent + '    nnet::load_compressed_weights_from_txt<{}, {}>({}, "{}.txt");\n'.format(
-                        w.type.name, w.nonzeros, w.name, w.name
-                    )
-                elif w.weight_class == 'ExponentWeightVariable':
+                if w.weight_class == 'ExponentWeightVariable':
                     out += indent + '    nnet::load_exponent_weights_from_txt<{}, {}>({}, "{}.txt");\n'.format(
                         w.type.name, w.data_length, w.name, w.name
                     )

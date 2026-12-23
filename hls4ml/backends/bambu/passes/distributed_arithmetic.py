@@ -115,8 +115,8 @@ class DistributedArithmeticCodegen(OptimizerPass):
 
     @requires('da')
     def transform(self, model: 'ModelGraph', node: Layer):
-        from da4ml.codegen.hls import hls_logic_and_bridge_gen
-        from da4ml.trace import FixedVariableArray, HWConfig, comb_trace
+        from alkaid.codegen.hls import hls_logic_and_bridge_gen
+        from alkaid.trace import FVArray, trace
 
         kernel: np.ndarray = node.attributes['weight'].data
         kernel = kernel.reshape(-1, kernel.shape[-1])
@@ -126,14 +126,14 @@ class DistributedArithmeticCodegen(OptimizerPass):
         k, i, f = get_kernel_inp_kif(node)
         hard_dc = int(os.environ.get('DA_HARD_DC', 2))
         options = {'hard_dc': hard_dc, 'search_all_decompose_dc': True}
-        inp = FixedVariableArray.from_kif(k, i, f, HWConfig(1, -1, -1), solver_options=options)
+        inp = FVArray.from_kif(k, i, f, solver_options=options)
         out = inp @ kernel
         if node.attributes['bias'] is not None:
             bias = node.attributes['bias'].data.ravel()
             assert len(bias) == n_out
             out += bias
-        sol = comb_trace(inp, out)
-        node.attributes['da_kernel_cost'] = sol.cost
+        comb = trace(inp, out)
+        node.attributes['da_kernel_cost'] = comb.cost
 
         backend = model.config.get_config_value('Backend').lower()
         assert backend in ('vitis', 'vivado', 'bambu')
@@ -141,7 +141,7 @@ class DistributedArithmeticCodegen(OptimizerPass):
 
         pragmas = ['#pragma HLS INLINE'] if flavor == 'vitis' else None
 
-        fn_str, _ = hls_logic_and_bridge_gen(sol, fn_name, flavor, pragmas=pragmas, print_latency=True)
+        fn_str, _ = hls_logic_and_bridge_gen(comb, fn_name, flavor, pragmas=pragmas, print_latency=True)
 
         io_type = node.model.config.get_config_value('IOType')
         if io_type != 'io_parallel':
@@ -281,7 +281,7 @@ class DALatencyConvTemplate(OptimizerPass):
             'PointwiseConv2D',
         ):
             return False
-        if node.get_attr('implementation') != 'linebuffer':
+        if node.get_attr('conv_implementation') != 'LineBuffer':
             return False
         io_type = node.model.config.get_config_value('IOType')
         return io_type == 'io_parallel'
@@ -361,8 +361,8 @@ class DistributedArithmeticEinsumCodegen(OptimizerPass):
 
     @requires('da')
     def transform(self, model: 'ModelGraph', node: Layer):
-        from da4ml.codegen.hls import hls_logic_and_bridge_gen
-        from da4ml.trace import FixedVariableArray, HWConfig, comb_trace
+        from alkaid.codegen.hls import hls_logic_and_bridge_gen
+        from alkaid.trace import FVArray, trace
 
         kernel: np.ndarray = node.attributes['weight'].data
         I, C, L_ker = kernel.shape
@@ -383,14 +383,14 @@ class DistributedArithmeticEinsumCodegen(OptimizerPass):
             fn_name = f'einsum_{node.index}_da_{i}_of_{I}'
             hard_dc = int(os.environ.get('DA_HARD_DC', 2))
             options = {'hard_dc': hard_dc, 'search_all_decompose_dc': True}
-            inp = FixedVariableArray.from_kif(_k, _i, _f, HWConfig(1, -1, -1), solver_options=options)
+            inp = FVArray.from_kif(_k, _i, _f, solver_options=options)
             out = inp @ kernel[i]
-            sol = comb_trace(inp, out)
+            comb = trace(inp, out)
 
-            node.attributes['da_kernel_cost'] += sol.cost
+            node.attributes['da_kernel_cost'] += comb.cost
 
             pragmas = ['#pragma HLS INLINE'] if flavor == 'vitis' else None
-            fn_str, _ = hls_logic_and_bridge_gen(sol, fn_name, flavor, pragmas=pragmas, print_latency=True)
+            fn_str, _ = hls_logic_and_bridge_gen(comb, fn_name, flavor, pragmas=pragmas, print_latency=True)
 
             fn_strs.append(fn_str)
             fn_call = f'{fn_name}(&inp_tpose[({i} * {L_data} + l0) * {C}], &out_tpose[({i} * {L_data} + l0) * {L_ker}]);'

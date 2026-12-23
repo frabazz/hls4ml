@@ -1,6 +1,5 @@
 from hls4ml.backends.fpga.fpga_types import (
     ArrayVariableConverter,
-    CompressedTypeConverter,
     ExponentTypeConverter,
     HLSTypeConverter,
     InplaceStreamVariableConverter,
@@ -10,7 +9,7 @@ from hls4ml.backends.fpga.fpga_types import (
     TypePrecisionConverter,
     VariableDefinition,
 )
-from hls4ml.model.types import CompressedType, ExponentType, NamedType, PackedType
+from hls4ml.model.types import ExponentType, NamedType, PackedType
 
 # region PackedType
 #
@@ -69,7 +68,6 @@ class BambuHLSTypeConverter(HLSTypeConverter):
         self.precision_converter = precision_converter
         self.type_map = {
             NamedType: NamedTypeConverter,
-            CompressedType: CompressedTypeConverter,
             ExponentType: ExponentTypeConverter,
             PackedType: BambuPackedTypeConverter,
         }
