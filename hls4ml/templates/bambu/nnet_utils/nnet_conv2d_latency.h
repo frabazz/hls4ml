@@ -33,7 +33,7 @@ void conv_2d_latency_cl(
 
 PartitionLoop:
     for (int i_part = 0; i_part < CONFIG_T::n_partitions; i_part++) {
-        //#pragma HLS PIPELINE II=CONFIG_T::reuse_factor rewind
+        #pragma HLS PIPELINE II=CONFIG_T::reuse_factor // rewind
 
         CONFIG_T::template fill_buffer<data_T, CONFIG_T>::fill_buffer(data, data_buf, i_part);
 

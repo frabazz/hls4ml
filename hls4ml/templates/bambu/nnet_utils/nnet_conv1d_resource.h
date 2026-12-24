@@ -51,7 +51,7 @@ PartitionLoop:
 
     ReuseLoop:
         for (unsigned i_rf = 0; i_rf < CONFIG_T::reuse_factor; i_rf++) {
-            //#pragma HLS PIPELINE II=1 rewind
+            #pragma HLS PIPELINE II=1 // rewind
 
             unsigned i_in = i_rf;
             unsigned i_out = 0;
@@ -90,19 +90,6 @@ PartitionLoop:
             }
         }
 
-        // PixelResultLoop:
-        //  #pragma clang loop unroll(full)
-        //  for (unsigned i_pxl = 0; i_pxl < CONFIG_T::n_pixels; i_pxl++) {
-        //  //#pragma HLS UNROLL
-        //  // Cast to "res_t" type
-        //  ResultLoop:
-        //      #pragma clang loop unroll(full)
-        //      for (unsigned i_res = 0; i_res < mult_n_out; i_res++) {
-        //          //#pragma HLS UNROLL
-        //          *(res++) = cast<data_T, res_T, typename CONFIG_T::mult_config>(acc[i_pxl][i_res]);
-        //      }
-        //  }
-
     PixelResultLoop:
         #pragma clang loop unroll(full)
         for (unsigned i_pxl = 0; i_pxl < CONFIG_T::n_pixels; i_pxl++) {
@@ -112,8 +99,7 @@ PartitionLoop:
             #pragma clang loop unroll(full)
             for (unsigned i_res = 0; i_res < mult_n_out; i_res++) {
                 //#pragma HLS UNROLL
-                res[(i_part * CONFIG_T::n_pixels + i_pxl) * mult_n_out + i_res] =
-                    cast<data_T, res_T, typename CONFIG_T::mult_config>(acc[i_pxl][i_res]);
+                *(res++) = cast<data_T, res_T, typename CONFIG_T::mult_config>(acc[i_pxl][i_res]);
             }
         }
     }

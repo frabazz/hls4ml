@@ -54,7 +54,7 @@ PartitionLoop:
 
     ReuseLoop:
         for (unsigned i_rf = 0; i_rf < CONFIG_T::reuse_factor; i_rf++) {
-            //#pragma HLS PIPELINE II=1 rewind
+            #pragma HLS PIPELINE II=1 // rewind
 
             unsigned i_w = i_rf;
             unsigned i_in = i_rf;

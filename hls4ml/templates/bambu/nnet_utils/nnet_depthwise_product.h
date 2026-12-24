@@ -15,7 +15,7 @@ void depthwise_product_latency(data_T data[CONFIG_T::n_in], res_T res[CONFIG_T::
     // Use a function_instantiate in case it helps to explicitly optimize unchanging weights/biases
     //#pragma HLS function_instantiate variable=weights
 
-    //#pragma HLS PIPELINE II=CONFIG_T::reuse_factor
+    #pragma HLS PIPELINE II=CONFIG_T::reuse_factor
 
     #pragma HLS ARRAY_PARTITION variable=mult complete
 
@@ -88,7 +88,7 @@ InitAccum:
 
 ReuseLoop:
     for (int ir = 0; ir < rufactor; ir++) {
-        //#pragma HLS PIPELINE II=1 rewind
+        #pragma HLS PIPELINE II=1 // rewind
 
         int in_index = ir;
         int out_index = ir;
@@ -165,7 +165,7 @@ IndexLoop:
 
 ReuseLoop:
     for (int ir = 0; ir < rufactor; ir++) {
-        //#pragma HLS PIPELINE II=1 rewind
+        #pragma HLS PIPELINE II=1 // rewind
 
         int in_index = ir;
         out_index = outidx[ir];
@@ -233,7 +233,7 @@ IndexLoop:
 
 ReuseLoop:
     for (int ir = 0; ir < rufactor; ir++) {
-        //#pragma HLS PIPELINE II=1 rewind
+        #pragma HLS PIPELINE II=1 // rewind
 
         int in_index = ir;
         int out_index = outidx[ir];

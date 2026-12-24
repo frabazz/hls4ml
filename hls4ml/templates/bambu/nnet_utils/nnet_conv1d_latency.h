@@ -32,7 +32,7 @@ void conv_1d_latency_cl(data_T data[CONFIG_T::in_width * CONFIG_T::n_chan],
 
 PartitionLoop:
     for (int i_part = 0; i_part < CONFIG_T::n_partitions; i_part++) {
-        //#pragma HLS PIPELINE II=CONFIG_T::reuse_factor rewind
+        #pragma HLS PIPELINE II=CONFIG_T::reuse_factor // rewind
 
         CONFIG_T::template fill_buffer<data_T, CONFIG_T>::fill_buffer(data, data_buf, i_part);
 
@@ -79,8 +79,7 @@ PartitionLoop:
             #pragma clang loop unroll(full)
             for (int i_res = 0; i_res < mult_n_out; i_res++) {
                 //#pragma HLS UNROLL
-                res[(i_part * CONFIG_T::n_pixels + i_pxl) * mult_n_out + i_res] =
-                    cast<data_T, res_T, typename CONFIG_T::mult_config>(acc[i_res]);
+                *(res++) = cast<data_T, res_T, typename CONFIG_T::mult_config>(acc[i_res]);
             }
         }
     }

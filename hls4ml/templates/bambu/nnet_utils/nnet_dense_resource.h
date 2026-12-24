@@ -59,7 +59,7 @@ BankData:
 
 ReuseLoop:
     for (int ir = 0; ir < rufactor; ir++) {
-        //#pragma HLS PIPELINE II=1 rewind
+        #pragma HLS PIPELINE II=1 // rewind
 
         int w_index = ir;
         int in_bank = 0;
@@ -168,7 +168,7 @@ IndexLoop:
 
 ReuseLoop:
     for (int ir = 0; ir < rufactor; ir++) {
-        //#pragma HLS PIPELINE II=1 rewind
+        #pragma HLS PIPELINE II=1 // rewind
 
         w_index = ir;
         out_index = outidx[ir] /*outstep*/;
@@ -238,7 +238,7 @@ InitAccum:
 
 ReuseLoop:
     for (int ir = 0; ir < rufactor; ir++) {
-        //#pragma HLS PIPELINE II=1 rewind
+        #pragma HLS PIPELINE II=1 // rewind
         typename CONFIG_T::accum_t tmpmult[block_factor];
         #pragma HLS ARRAY_PARTITION variable=tmpmult complete
 
