@@ -1,0 +1,94 @@
+# Layers and settings supported by the Bambu backend: only those expected to pass the RTL cosimulation. A layer without
+# an entry is not supported, and the limitations under a layer are the cases it does not support. The format is
+# described at https://fastmachinelearning.org/hls4ml/backend/supported_features.html
+
+layers:
+  Activation:
+    activation:
+      description: an activation function other than linear and relu
+      when:
+        activation: {not_in: [linear, relu]}
+  BatchNormalization:
+    channels_first:
+      description: data in the channels_first format with more than one dimension
+      when:
+        data_format: {in: [channels_first]}
+        n_filt: {not_in: [-1]}
+  Conv1D:
+    strategy: &strategy
+      description: strategies other than Latency and Resource
+      when:
+        strategy: {not_in: [latency, resource]}
+    channels_first: &channels_first
+      description: data in the channels_first format
+      when:
+        data_format: {in: [channels_first]}
+    dilation: &dilation
+      description: dilation other than 1
+      when:
+        dilation: {not_in: [1]}
+    encoded: &encoded
+      description: the Encoded implementation with io_stream
+      when:
+        conv_implementation: {in: [encoded]}
+        io_type: {in: [io_stream]}
+  Conv2D:
+    strategy: *strategy
+    channels_first: *channels_first
+    dilation: *dilation
+    encoded: *encoded
+  Dense:
+    strategy: *strategy
+  DepthwiseConv2D:
+    strategy: *strategy
+    channels_first: *channels_first
+    dilation: *dilation
+    encoded: *encoded
+    resource:
+      description: the Resource strategy with io_parallel
+      when:
+        strategy: {in: [resource]}
+        io_type: {in: [io_parallel]}
+    depth_multiplier:
+      description: a depth multiplier other than 1
+      when:
+        depth_multiplier: {not_in: [1]}
+  Input:
+  Pooling1D:
+    pool_op: &max_only
+      description: a pooling other than max
+      when:
+        pool_op: {not_in: [max]}
+    channels_first: *channels_first
+    pool_width: &pool_width
+      description: a pool width different from the stride width
+      when:
+        pool_width: {not_equal_to: stride_width}
+    pad_left: &pad_left
+      description: padding on the left
+      when:
+        pad_left: {not_in: [0]}
+    pad_right: &pad_right
+      description: padding on the right
+      when:
+        pad_right: {not_in: [0]}
+  Pooling2D:
+    pool_op: *max_only
+    channels_first: *channels_first
+    pool_height:
+      description: a pool height different from the stride height
+      when:
+        pool_height: {not_equal_to: stride_height}
+    pool_width: *pool_width
+    pad_top:
+      description: padding at the top
+      when:
+        pad_top: {not_in: [0]}
+    pad_bottom:
+      description: padding at the bottom
+      when:
+        pad_bottom: {not_in: [0]}
+    pad_left: *pad_left
+    pad_right: *pad_right
+  Reshape:
+  Softmax:
