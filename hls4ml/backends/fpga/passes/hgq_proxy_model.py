@@ -1,6 +1,5 @@
 import numpy as np
 
-from hls4ml.backends import Backend
 from hls4ml.backends.template import FunctionCallTemplate
 from hls4ml.model.layers import Layer
 from hls4ml.model.optimizer import OptimizerPass
@@ -15,38 +14,49 @@ def to_apfixed(k, b, i, RND, SAT):
 
 def to_acfixed(k, b, i, RND, SAT):
     k = 'false' if k == 0 else 'true'
-    if b == 1:
-        # Currently oneAPI ac_fixed requires at least two bits for both signed and unsigned cases
-        # Should be fixed in the future once oneAPI supports 1-bit unsigned ac_fixed
-        b = 2
     return f'ac_fixed<{b},{i},{k},AC_{RND},AC_{SAT}>'
+
+
+def acfixed_1bit_mask(idx, k, i, RND, SAT):
+    """ac_fixed needs at least two bits, so quantize to a 2-bit type with the same step and select the 1-bit value"""
+    t = f'{to_acfixed(k, 2, i + 1, RND, SAT)}(inp[{idx}])'
+    value = float(-(2.0 ** (i - 1)) if k else 2.0 ** (i - 1))
+    if SAT == 'WRAP':
+        cond = f'{t}[0]'
+    elif k:
+        cond = f'{t} < 0'
+    else:
+        cond = f'{t} != 0'
+    return f'out[{idx}] = ({cond}) ? {value!r} : 0.0;'
 
 
 def generate_mask_fn(
     name: str, shape: tuple[int, ...], k: np.ndarray, b: np.ndarray, i: np.ndarray, RND: str, SAT: str, backend: str
 ) -> str:
-    """Generate heterogenous quantization mask function, ONLY works for IOType=io_parallel"""
+    """Generate heterogeneous quantization mask function, ONLY works for IOType=io_parallel"""
     assert k.shape[0] == b.shape[0] == i.shape[0] == 1
-    assert backend.lower() in ('oneapi', 'quartus', 'vivado', 'vitis'), f'Backend {backend} not tested'
+    if backend.lower() not in ('altera', 'vivado', 'vitis', 'vivadoaccelerator', 'coyote'):
+        raise NotImplementedError(f'The {backend} backend does not support heterogeneous quantization (layer {name})')
     Ks, Bs, Is = k[0], b[0], i[0]
     Ks, Bs, Is = np.broadcast_to(Ks, shape), np.broadcast_to(Bs, shape), np.broadcast_to(Is, shape)
     Ks, Bs, Is = Ks.ravel(), Bs.ravel(), Is.ravel()
     masks = []
-    to_fixed = to_acfixed if backend.lower() in ['oneapi', 'quartus'] else to_apfixed
+    to_fixed = to_acfixed if backend.lower() == 'altera' else to_apfixed
     for idx, (k, b, i) in enumerate(zip(Ks, Bs, Is)):
-        if b == 0:
+        if b <= 0:
+            # b <= 0 means nothing is representable: the channel is a constant zero
             fn = f'out[{idx}] = 0;'
+        elif b == 1 and to_fixed is to_acfixed:
+            fn = acfixed_1bit_mask(idx, k, i, RND, SAT)
         else:
             fn = f'out[{idx}] = {to_fixed(k, b, i, RND, SAT)}(inp[{idx}]);'
         masks.append(f'    {fn}')
     body = '\n'.join(masks)
-    arguments = (
-        'input_t *inp, output_t *out' if backend.lower() not in ['oneapi', 'quartus'] else 'input_t &inp, output_t &out'
-    )
+    arguments = 'input_t *inp, output_t *out' if backend.lower() != 'altera' else 'input_t &inp, output_t &out'
     mask_fn = f"""
 template<typename input_t, typename output_t>
 void {name}({arguments}) {{
-    {'#pragma HLS INLINE' if backend.lower() not in ['oneapi', 'quartus'] else ''}
+    {'#pragma HLS INLINE' if backend.lower() != 'altera' else ''}
 
 {body}
 }}
@@ -59,9 +69,6 @@ class ProcessFixedPointQuantizerLayer(OptimizerPass):
         return isinstance(node, FixedPointQuantizer)
 
     def transform(self, model, node: FixedPointQuantizer):
-        if model.config.config['IOType'] != 'io_parallel':
-            raise NotImplementedError('Heterogenous quantization for activations is only supported with IOType=io_parallel')
-
         backend = model.config.config['Backend']
 
         name = node.name
@@ -103,9 +110,3 @@ class ProcessUnaryLUTCall(FunctionCallTemplate):
         params['table'] = node.get_weights('table').name
 
         return self.template.format(**params)
-
-
-def register_hgq_proxy_model(backend: Backend):
-    backend.register_pass('process_fixed_point_quantizer_layer', ProcessFixedPointQuantizerLayer)
-    backend.register_template(ProcessFixedPointQuantizerCall)
-    backend.register_template(ProcessUnaryLUTCall)

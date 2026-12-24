@@ -1,6 +1,6 @@
 import numpy as np
 
-from hls4ml.model.layers import BatchNormalization, Conv1D, Conv2D, Dense
+from hls4ml.model.layers import BatchNormalization, Conv1D, Conv2D, Dense, DepthwiseConv1D, DepthwiseConv2D
 from hls4ml.model.optimizer import OptimizerPass
 from hls4ml.model.types import FixedPrecisionType, IntegerPrecisionType, UnspecifiedPrecisionType, XnorPrecisionType
 
@@ -12,15 +12,17 @@ class FuseBatchNormalization(OptimizerPass):
     weight/scale of 1 or a bias of 0, this optimizer does not merge nodes when both the weight and scale or both biases
     are quantized.
 
-    Note:  Consider restricting this to ApplyAlpha.  Batch Normalization quantization seems to be ignored.
+    Note:  Consider restricting this to ApplyAlpha.
 
-    Note:  This optimizer may not be safe if weights are updateable. May need to turn off.
+    Note:  This optimizer may not be safe if weights are updateable. May need to turn off. A BatchNormalization with
+    external parameters is not merged, so that its parameters can be loaded at run time.
     """
 
     def match(self, node):
         prev_node = node.get_input_node()
         basic_match = (
             isinstance(node, BatchNormalization)
+            and not node.get_attr('external_parameters')
             and isinstance(prev_node, (Dense, Conv1D, Conv2D))
             and isinstance(prev_node.get_output_variable().type.precision, UnspecifiedPrecisionType)
         )
@@ -34,9 +36,10 @@ class FuseBatchNormalization(OptimizerPass):
             b0 = prev_node.weights['bias'].data_unquantized
             s1 = node.weights['scale'].data_unquantized
             b1 = node.weights['bias'].data_unquantized
+            weight_quantizer = self.weight_quantizer(prev_node)
             scale_compatible = (
-                (prev_node.get_attr('weight_quantizer') is None and node.get_attr('scale_quantizer') is None)
-                or ((s0 == np.ones_like(s0)).all() and prev_node.get_attr('weight_quantizer') is None)
+                (weight_quantizer is None and node.get_attr('scale_quantizer') is None)
+                or ((s0 == np.ones_like(s0)).all() and weight_quantizer is None)
                 or ((s1 == np.ones_like(s1)).all() and node.get_attr('scale_quantizer') is None)
             )
             bias_compatible = (
@@ -48,6 +51,9 @@ class FuseBatchNormalization(OptimizerPass):
 
         else:
             return False
+
+    def weight_quantizer(self, node):
+        return node.get_attr('weight_quantizer') or node.get_attr('depthwise_quantizer')
 
     def transform(self, model, node):
         """Fuse weight and bias of Dense/Conv1D/Conv2D layer with BN values."""
@@ -73,13 +79,29 @@ class FuseBatchNormalization(OptimizerPass):
         ):
             return False
 
-        fused_weight = bn_scale.data * parent_weight.data
-        fused_bias = bn_scale.data * parent_bias.data + bn_bias.data
+        scale, bias = bn_scale.data, bn_bias.data
+        if scale.ndim > 1:
+            # A constant merged on multi-dimensional data arrives broadcast to the full output shape, but the parent
+            # layer holds one scale and bias per output feature. Fuse only if they repeat over the leading axes.
+            n_features = parent_bias.data.size
+            scale_rows, bias_rows = scale.reshape(-1, n_features), bias.reshape(-1, n_features)
+            if (scale_rows != scale_rows[0]).any() or (bias_rows != bias_rows[0]).any():
+                return False
+            scale, bias = scale_rows[0], bias_rows[0]
+
+        if isinstance(parent_node, (DepthwiseConv1D, DepthwiseConv2D)):
+            # The last two axes of a depthwise kernel, the input channels and the depth multiplier, together hold its
+            # output channels
+            shape = parent_weight.data.shape
+            fused_weight = (scale * parent_weight.data.reshape(*shape[:-2], -1)).reshape(shape)
+        else:
+            fused_weight = scale * parent_weight.data
+        fused_bias = scale * parent_bias.data + bias
 
         w_quantizer = (
             node.get_attr('scale_quantizer')
             if node.get_attr('scale_quantizer') is not None
-            else parent_node.get_attr('weight_quantizer')
+            else self.weight_quantizer(parent_node)
         )
         b_quantizer = (
             node.get_attr('bias_quantizer')

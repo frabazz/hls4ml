@@ -116,7 +116,6 @@ def convert_from_config(config):
     else:
         yamlConfig = config
 
-    model = None
     if 'OnnxModel' in yamlConfig:
         model = onnx_to_hls(yamlConfig)
     elif 'PytorchModel' in yamlConfig:
@@ -131,6 +130,9 @@ def convert_from_config(config):
             model = keras_v3_to_hls(yamlConfig, allow_da_fallback, allow_v2_fallback)
         else:
             model = keras_v2_to_hls(yamlConfig)
+    else:
+        # KerasJson and/or KerasH5 files
+        model = keras_v2_to_hls(yamlConfig)
 
     return model
 
@@ -149,12 +151,6 @@ def _check_hls_config(config, hls_config):
     if 'Flows' in hls_config:
         config['HLSConfig']['Flows'] = hls_config['Flows']
 
-    if 'Optimizers' in hls_config:
-        config['HLSConfig']['Optimizers'] = hls_config['Optimizers']
-
-    if 'SkipOptimizers' in hls_config:
-        config['HLSConfig']['SkipOptimizers'] = hls_config['SkipOptimizers']
-
     return
 
 
@@ -172,7 +168,7 @@ def convert_from_keras_model(
     project_name='myproject',
     input_data_tb=None,
     output_data_tb=None,
-    backend='Vivado',
+    backend='Vitis',
     hls_config=None,
     bit_exact=None,
     allow_da_fallback=True,
@@ -191,8 +187,7 @@ def convert_from_keras_model(
             used during csim and cosim.
         output_data_tb (str, optional): String representing the path of output data in .npy or .dat format that will be
             used during csim and cosim.
-        backend (str, optional): Name of the backend to use, e.g., 'Vivado'
-            or 'Quartus' or 'Catapult'.
+        backend (str, optional): Name of the backend to use, e.g., 'Vitis' or 'Catapult'. Defaults to 'Vitis'.
         board (str, optional): One of target boards specified in `supported_board.json` file. If set to `None` a default
             device of a backend will be used. See documentation of the backend used.
         part (str, optional): The FPGA part. If set to `None` a default part of a backend will be used.
@@ -254,7 +249,7 @@ def convert_from_pytorch_model(
     project_name='myproject',
     input_data_tb=None,
     output_data_tb=None,
-    backend='Vivado',
+    backend='Vitis',
     hls_config=None,
     **kwargs,
 ):
@@ -268,7 +263,7 @@ def convert_from_pytorch_model(
             used during csim and cosim. Defaults to None.
         output_data_tb (str, optional): String representing the path of output data in .npy or .dat format that will be
             used during csim and cosim. Defaults to None.
-        backend (str, optional): Name of the backend to use, e.g., 'Vivado' or 'Quartus' or 'Catapult'. Defaults to 'Vivado'.
+        backend (str, optional): Name of the backend to use, e.g., 'Vitis' or 'Catapult'. Defaults to 'Vitis'.
         board (str, optional): One of target boards specified in `supported_board.json` file. If set to `None` a default
             device of a backend will be used. See documentation of the backend used.
         part (str, optional): The FPGA part. If set to `None` a default part of a backend will be used.
@@ -287,15 +282,11 @@ def convert_from_pytorch_model(
         Exception: If precision and reuse factor are not present in 'hls_config'.
 
     Notes:
-        Pytorch uses the "channels_first" data format for its tensors, while hls4ml expects the "channels_last" format
-        used by keras. By default, hls4ml will automatically add layers to the model which transpose the inputs to the
-        "channels_last" format. Not that this is not supported for the "io_stream" io_type, for which the user will have
-        to transpose the input by hand before passing it to hls4ml. In that case the "channels_last_conversion" argument of
-        the "config_from_pytorch_model" function needs to be set to "internal". This argument can be used to completely
-        disable this internal conversion. By default, the output of the model remains
-        in the "channels_last" data format. The "transpose_outputs" argument of the "config_from_pytorch_model" can be
-        used to add a layer to the model that transposes back to "channels_first". As before, this will not work for
-        io_stream.
+        PyTorch stores convolutional data channels-first, while hls4ml implements convolutions and pooling on
+        channels-last data. hls4ml infers the stored order of every tensor and inserts transposes only where layers
+        disagree. The layout at the model inputs and outputs is set by the "input_layout" and "output_layout"
+        arguments of "config_from_pytorch_model": 'source' (default) keeps PyTorch's order for "predict()", 'native'
+        uses the order of the adjacent layer, which "hls_model.get_io_layouts()" reports.
 
     Returns:
         ModelGraph: hls4ml model.
@@ -326,7 +317,7 @@ def convert_from_onnx_model(
     project_name='myproject',
     input_data_tb=None,
     output_data_tb=None,
-    backend='Vivado',
+    backend='Vitis',
     hls_config=None,
     bit_exact=None,
     **kwargs,
@@ -343,8 +334,7 @@ def convert_from_onnx_model(
             used during csim and cosim.
         output_data_tb (str, optional): String representing the path of output data in .npy or .dat format that will be
             used during csim and cosim.
-        backend (str, optional): Name of the backend to use, e.g., 'Vivado'
-            or 'Quartus' or 'Catapult'.
+        backend (str, optional): Name of the backend to use, e.g., 'Vitis' or 'Catapult'. Defaults to 'Vitis'.
         board (str, optional): One of target boards specified in `supported_board.json` file. If set to `None` a default
             device of a backend will be used. See documentation of the backend used.
         part (str, optional): The FPGA part. If set to `None` a default part of a backend will be used.
@@ -399,6 +389,7 @@ def convert_from_symbolic_expression(
     input_data_tb=None,
     output_data_tb=None,
     precision='ap_fixed<16,6>',
+    hls_compiler='vitis_hls',
     **kwargs,
 ):
     """Converts a given (SymPy or string) expression to hls4ml model.
@@ -438,17 +429,25 @@ def convert_from_symbolic_expression(
         part (str, optional): The FPGA part. If set to `None` a default part of a backend will be used.
         clock_period (int, optional): Clock period of the design.
             Defaults to 5.
-        compiler (str, optional): Compiler to use, ``vivado_hls`` or ``vitis_hls``. Defaults to ``vivado_hls``.
-        hls_include_path (str, optional): Path to HLS inlcude files. If `None` the location will be inferred from the
-            location of the `compiler` used. If an empty string is passed the HLS math libraries won't be used during
+        hls_compiler (str, optional): HLS compiler to use.
+            Must be ``'vivado_hls'`` or ``'vitis_hls'``. Defaults to ``'vitis_hls'``.
+        hls_include_path (str, optional): Path to HLS include files. If `None` the location will be inferred from the
+            location of the compiler. If an empty string is passed the HLS math libraries won't be used during
             compilation, meaning Python integration won't work unless all functions are LUT-based. Doesn't affect synthesis.
             Defaults to None.
         hls_libs_path (str, optional): Path to HLS libs files. If `None` the location will be inferred from the
-            location of the `compiler` used. Defaults to None.
+            location of the compiler. Defaults to None.
 
     Returns:
         ModelGraph: hls4ml model.
     """
+    _valid_compilers = ('vivado_hls', 'vitis_hls')
+    if hls_compiler not in _valid_compilers:
+        raise ValueError(f"hls_compiler must be one of {_valid_compilers}, got '{hls_compiler}'")
+
+    # Remove legacy 'compiler' kwarg if passed to avoid duplicate keyword argument
+    kwargs.pop('compiler', None)
+
     import sympy
 
     if not isinstance(expr, (list, set)):
@@ -490,7 +489,9 @@ def convert_from_symbolic_expression(
     expr_layer['use_built_in_luts'] = use_built_in_lut_functions
     layer_list.append(expr_layer)
 
-    config = create_config(output_dir=output_dir, project_name=project_name, backend='SymbolicExpression', **kwargs)
+    config = create_config(
+        output_dir=output_dir, project_name=project_name, backend='SymbolicExpression', compiler=hls_compiler, **kwargs
+    )
 
     # config['Expression'] = str(expr)
     config['NSymbols'] = n_symbols

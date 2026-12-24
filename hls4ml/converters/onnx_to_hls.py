@@ -1,3 +1,5 @@
+import inspect
+
 from hls4ml.model import ModelGraph
 from hls4ml.utils.dependency import requires
 
@@ -77,6 +79,19 @@ def get_input_shape(graph, node):
         if dim:
             rv.append(dim)
     return rv
+
+
+def get_default_opset(onnx_model):
+    """Return the version of the default (ai.onnx) operator set imported by the model.
+
+    Arguments:
+        onnx_model:  the onnx model, or a QONNX ModelWrapper around it
+
+    Returns:
+        int: The opset version, or None if the model does not import the default domain.
+    """
+    proto = getattr(onnx_model, 'model', onnx_model)  # ModelWrapper keeps the ModelProto in 'model'
+    return next((imp.version for imp in proto.opset_import if imp.domain in ('', 'ai.onnx')), None)
 
 
 def get_constant_value(graph, constant_name):
@@ -188,7 +203,7 @@ def parse_onnx_model(onnx_model):
 
     # We don't infer the shapes because the qonnx package preprocessing does it.
 
-    # Obtain list of input/ouput layers
+    # Obtain list of input/output layers
     all_inputs = [x.name for x in onnx_model.graph.input]
     all_initializers = [x.name for x in onnx_model.graph.initializer]
     input_layers = [x for x in all_inputs if x not in all_initializers]
@@ -203,7 +218,7 @@ def parse_onnx_model(onnx_model):
         input_layer['class_name'] = 'InputLayer'
         inp_shape = get_global_input_shape(onnx_model.graph, inp)
         # We only support ONNX where the first dimension is the batch dimension.
-        # Remove the batch dimension in all subsequnt use
+        # Remove the batch dimension in all subsequent use
         input_layer['input_shape'] = inp_shape[1:]
 
         print('Input shape:', input_layer['input_shape'])
@@ -233,6 +248,8 @@ def parse_onnx_model(onnx_model):
 
     supported_layers = get_supported_onnx_layers() + skip_layers
 
+    default_opset = get_default_opset(onnx_model)
+
     print('Topology:')
     for node in onnx_model.graph.node:
         if node.op_type not in supported_layers:
@@ -255,7 +272,12 @@ def parse_onnx_model(onnx_model):
         input_names = [inputs_map.get(x, x) for x in node.input]
 
         # Process the layer
-        layer = layer_handlers[node.op_type](node, input_names, input_shapes, onnx_model.graph)
+        handler = layer_handlers[node.op_type]
+        if 'opset' in inspect.signature(handler).parameters:
+            # Only handlers whose semantics changed between opsets ask for it, the others keep the common signature
+            layer = handler(node, input_names, input_shapes, onnx_model.graph, opset=default_opset)
+        else:
+            layer = handler(node, input_names, input_shapes, onnx_model.graph)
 
         sanitize_layer_name(layer)
         print(f'Layer name: {layer["name"]}, layer type: {layer["class_name"]}, current shape: {input_shapes}')
@@ -292,5 +314,4 @@ def onnx_to_hls(config):
     #################
 
     print('Creating HLS model')
-    hls_model = ModelGraph.from_layer_list(config, layer_list, input_layers, output_layers)
-    return hls_model
+    return ModelGraph.from_layer_list(config, layer_list, input_layers, output_layers)

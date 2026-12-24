@@ -50,20 +50,20 @@ def _validate_einsum_expr(fn: str, shape0: tuple[int, ...], shape1: tuple[int, .
         for a in in0:
             if in0.count(a) == 1:
                 continue
-            a = a if a != '0' else '...'
-            raise ValueError(f"einsum string {fn} is invalid: input0 subscripts includes '{a}' multiple times")
+            subscript = a if a != '0' else '...'
+            raise ValueError(f"einsum string {fn} is invalid: input0 subscripts includes '{subscript}' multiple times")
     if len(sax_in1) != len(ax_in1):
         for a in in1:
             if in1.count(a) == 1:
                 continue
-            a = a if a != '0' else '...'
-            raise ValueError(f"einsum string {fn} is invalid: input1 subscripts includes '{a}' multiple times")
+            subscript = a if a != '0' else '...'
+            raise ValueError(f"einsum string {fn} is invalid: input1 subscripts includes '{subscript}' multiple times")
     if len(sax_out) != len(ax_out):
         for a in out:
             if out.count(a) == 1:
                 continue
-            a = a if a != '0' else '...'
-            raise ValueError(f"einsum string {fn} is invalid: output subscripts includes '{a}' multiple times")
+            subscript = a if a != '0' else '...'
+            raise ValueError(f"einsum string {fn} is invalid: output subscripts includes '{subscript}' multiple times")
 
     # Invalid broadcasting
     if '0' in sax_in0 or '0' in sax_in1 or '0' in sax_out:
@@ -129,6 +129,39 @@ def _validate_einsum_expr(fn: str, shape0: tuple[int, ...], shape1: tuple[int, .
 
     out_shape = tuple(shape0[ax_in0.index(a)] if a in ax_in0 else shape1[ax_in1.index(a)] for a in ax_out)
     return f'{in0},{in1}->{out}', out_shape
+
+
+def strip_batch_dim(equation: str, einsum_dense: bool = True):
+    """Remove the batch dimension from the equation.
+
+    Args:
+        equation (str): The einsum equation.
+        einsum_dense (bool): Whether the equation is for EinsumDense layer.
+
+    Returns:
+        str: The einsum equation without the batch dimension.
+    """
+
+    _inps, out = equation.split('->')
+    inp0, inp1 = _inps.split(',')
+    if einsum_dense:
+        if inp0.startswith('...'):
+            assert out.startswith('...'), f'Error in eq: {equation}: Batch dim mismatch for the input and output.'
+        else:
+            assert inp0[0] == out[0], f'Error in eq: {equation}: Batch dim mismatch for the input and output.'
+            assert inp0[0] not in inp1, f'Error in eq: {equation}: Batch dim is used in the kernel.'
+            inp0, out = inp0[1:], out[1:]
+    else:
+        if inp0.startswith('...'):
+            # fmt: off
+            assert inp1.startswith('...') and out.startswith('...'), (
+                f'Error in eq: {equation}: Batch dim mismatch for the inputs and output.'
+            )
+            # fmt: on
+        else:
+            assert inp0[0] == inp1[0] == out[0], f'Error in eq: {equation}: Batch dim mismatch for the inputs and output.'
+            inp0, inp1, out = inp0[1:], inp1[1:], out[1:]
+    return f'{inp0},{inp1}->{out}'
 
 
 def parse_einsum(fn: str, input_shape0: tuple[int, ...], input_shape1: tuple[int, ...]) -> EinsumRecipe:

@@ -2,8 +2,8 @@ import math
 
 import numpy as np
 
-from hls4ml.converters.pytorch_to_hls import pytorch_handler
-from hls4ml.utils.einsum_utils import _validate_einsum_expr
+from hls4ml.converters.pytorch_to_hls import get_call_arg, pytorch_handler
+from hls4ml.utils.einsum_utils import _validate_einsum_expr, strip_batch_dim
 
 
 @pytorch_handler('Constant')
@@ -33,17 +33,19 @@ def parse_linear_layer(operation, layer_name, input_names, input_shapes, node, c
     layer['name'] = layer_name
     layer['inputs'] = input_names
 
-    layer['weight_data'] = class_object.weight.data.numpy()
+    if class_object is None:
+        raise Exception('parsing of torch.nn.functional.linear not supported yet, please use torch.nn.Linear class')
+
+    # PyTorch stores Linear weights as (n_out, n_in), Dense expects (n_in, n_out). This is a storage
+    # convention, independent of the data format, so it is handled here for every ChannelsLastConversion mode
+    layer['weight_data'] = class_object.weight.data.numpy().transpose()
     if class_object.bias is not None:
         layer['bias_data'] = class_object.bias.data.numpy()
     else:
         layer['bias_data'] = None
 
-    if class_object is not None:
-        layer['n_in'] = class_object.in_features
-        layer['n_out'] = class_object.out_features
-    else:
-        raise Exception('parsing of torch.nn.functional.linear not supported yet, please use torch.nn.Linear class')
+    layer['n_in'] = class_object.in_features
+    layer['n_out'] = class_object.out_features
 
     # Handling whether bias is used or not
     if class_object.bias is None:
@@ -57,7 +59,7 @@ def parse_linear_layer(operation, layer_name, input_names, input_shapes, node, c
     return layer, output_shape
 
 
-activation_layers = ['Softmax', 'ReLU', 'LeakyReLU', 'Threshold', 'ELU', 'PReLU', 'Sigmoid', 'Tanh']
+activation_layers = ['Softmax', 'ReLU', 'ReLU6', 'Hardtanh', 'LeakyReLU', 'Threshold', 'ELU', 'PReLU', 'Sigmoid', 'Tanh']
 
 
 @pytorch_handler(*activation_layers)
@@ -77,40 +79,67 @@ def parse_activation_layer(operation, layer_name, input_names, input_shapes, nod
         if layer['class_name'] == 'ELU':
             layer['activ_param'] = class_object.alpha
         if layer['class_name'] == 'PReLU':
-            layer['param_data'] = class_object.weight.data.numpy()
+            # PyTorch has one weight per channel (axis 1 of the input) or a single one for all elements, but the
+            # kernel reads one weight per element, so expand it to the shape of the input without the batch axis
+            weight = class_object.weight.data.numpy()
+            features = input_shapes[0][1:]
+            layer['param_data'] = np.broadcast_to(weight.reshape(-1, *[1] * (len(features) - 1)), features).copy()
         if layer['class_name'] == 'Threshold':
+            if class_object.value != 0:
+                raise NotImplementedError(
+                    f'Layer {layer_name}: Threshold with a replacement value other than 0 is not supported.'
+                )
             layer['activ_param'] = class_object.threshold
             layer['class_name'] = 'ThresholdedReLU'
             layer['activation'] = 'ThresholdedReLU'
             if layer['activ_param'] < 0:
                 raise Exception('negative threshold values not supported')
+        if layer['class_name'] in ['ReLU6', 'Hardtanh']:
+            min_val = class_object.min_val
+            max_val = class_object.max_val
         if hasattr(class_object, 'dim'):
             layer['axis'] = class_object.dim
-            if layer['class_name'] == 'Softmax' and layer['axis'] is None:
-                layer['axis'] = -1
-            if 'IOType' in config:
-                if layer['class_name'] == 'Softmax' and config['IOType'] == 'io_stream' and layer['axis'] != -1:
-                    raise Exception('dim needs to be -1 for io_stream')
     else:
         if layer['class_name'] in ['ReLU', 'Sigmoid', 'Tanh']:
             layer['class_name'] = 'Activation'
         if layer['class_name'] == 'LeakyReLU':
-            layer['activ_param'] = node.kwargs['negative_slope']
+            layer['activ_param'] = get_call_arg(node, 1, 'negative_slope', 0.01)
         if layer['class_name'] == 'ELU':
-            layer['activ_param'] = node.kwargs['alpha']
+            layer['activ_param'] = get_call_arg(node, 1, 'alpha', 1.0)
         if layer['class_name'] == 'Threshold':
-            layer['activ_param'] = node.args[1]
+            if get_call_arg(node, 2, 'value', 0) != 0:
+                raise NotImplementedError(
+                    f'Layer {layer_name}: Threshold with a replacement value other than 0 is not supported.'
+                )
+            layer['activ_param'] = get_call_arg(node, 1, 'threshold')
             if layer['activ_param'] < 0:
                 raise Exception('negative threshold values not supported')
             layer['class_name'] = 'ThresholdedReLU'
             layer['activation'] = 'ThresholdedReLU'
-        if 'dim' in node.kwargs:
-            layer['axis'] = node.kwargs['dim']
-            if layer['class_name'] == 'Softmax' and layer['axis'] is None:
-                layer['axis'] = -1
-            if 'IOType' in config:
-                if layer['class_name'] == 'Softmax' and config['IOType'] == 'io_stream' and layer['axis'] != -1:
-                    raise Exception('dim needs to be -1 for io_stream')
+        if layer['class_name'] == 'ReLU6':
+            min_val, max_val = 0.0, 6.0
+        if layer['class_name'] == 'Hardtanh':
+            min_val = get_call_arg(node, 1, 'min_val', -1.0)
+            max_val = get_call_arg(node, 2, 'max_val', 1.0)
+        if layer['class_name'] == 'Softmax':
+            layer['axis'] = get_call_arg(node, 1, 'dim', None)
+
+    if layer['class_name'] in ['ReLU6', 'Hardtanh']:
+        # ReLU6 is Hardtanh(0, 6); Hardtanh clipped at 0 from below is a clipped ReLU
+        if min_val != 0:
+            raise NotImplementedError(f'Layer {layer_name}: Hardtanh is only supported with min_val == 0 (a clipped ReLU).')
+        layer['class_name'] = 'ClippedReLU'
+        layer['activation'] = 'clippedrelu'
+        layer['activ_param'] = max_val
+
+    if layer['class_name'] == 'Softmax':
+        if layer.get('axis') is None:
+            layer['axis'] = -1
+        ax = layer['axis'] if layer['axis'] >= 0 else len(input_shapes[0]) + layer['axis']
+        layer['n_outer'] = math.prod(input_shapes[0][1:ax])
+        layer['n_inner'] = math.prod(input_shapes[0][ax + 1 :])
+        if layer['axis'] == len(input_shapes[0]) - 1:
+            layer['axis'] = -1  # the last dimension, in its canonical form
 
     output_shape = input_shapes[0]
     return layer, output_shape
@@ -132,6 +161,11 @@ def parse_batchnorm_layer(operation, layer_name, input_names, input_shapes, node
 
     # batchnorm para
     if node.op == 'call_module':
+        if not class_object.track_running_stats:
+            raise NotImplementedError(
+                f'Layer {layer_name}: BatchNorm with track_running_stats=False is not supported '
+                '(it normalizes with per-batch statistics at inference time).'
+            )
         layer['epsilon'] = class_object.eps
         layer['use_gamma'] = layer['use_beta'] = class_object.affine
 
@@ -184,10 +218,24 @@ def parse_layernorm_layer(operation, layer_name, input_names, input_shapes, node
         )
     layer['seq_len'] = input_shapes[0][-2]
 
+    # only the last dimension can be normalized; a longer normalized_shape would be silently reduced to it
+    if tuple(class_object.normalized_shape) != (input_shapes[0][-1],):
+        raise NotImplementedError(
+            f'Layer {layer_name}: LayerNorm with normalized_shape={tuple(class_object.normalized_shape)} is not supported; '
+            f'only normalization over the last dimension ({input_shapes[0][-1]},) is supported.'
+        )
+
     layer['axis'] = 2
 
-    layer['gamma_data'] = class_object.weight.data.numpy()
-    layer['beta_data'] = class_object.bias.data.numpy()
+    # with elementwise_affine=False (or bias=False) the weights do not exist; substitute identity values
+    if class_object.weight is not None:
+        layer['gamma_data'] = class_object.weight.data.numpy()
+    else:
+        layer['gamma_data'] = np.ones(class_object.normalized_shape)
+    if class_object.bias is not None:
+        layer['beta_data'] = class_object.bias.data.numpy()
+    else:
+        layer['beta_data'] = np.zeros(class_object.normalized_shape)
 
     if class_object.eps <= 0:
         raise Exception('epsilon must be positive')
@@ -213,15 +261,39 @@ def parse_einsum_layer(operation, layer_name, input_names, input_shapes, node, c
     layer['name'] = layer_name
     layer['inputs'] = input_names
 
-    # Need to set batch size to a real value instead of 'None'. Using '1' as dummy value
-    import copy
+    # The batch dimension is not part of the layer, so drop it from the equation and the shapes
+    equation = strip_batch_dim(node.args[0].replace(' ', ''), einsum_dense=False)
+    layer['inp0_shape'] = tuple(input_shapes[0][1:])
+    layer['inp1_shape'] = tuple(input_shapes[1][1:])
 
-    input_shapes_tmp = copy.deepcopy(input_shapes)
-    input_shapes_tmp[0][0] = 1
-    input_shapes_tmp[1][0] = 1
-    layer['inp0_shape'] = tuple(input_shapes_tmp[0])
-    layer['inp1_shape'] = tuple(input_shapes_tmp[1])
+    layer['equation'], out_shape = _validate_einsum_expr(equation, layer['inp0_shape'], layer['inp1_shape'])
+    layer['out_shape'] = out_shape if out_shape else (1,)  # Scalar output
 
-    layer['equation'], layer['out_shape'] = _validate_einsum_expr(node.args[0], layer['inp0_shape'], layer['inp1_shape'])
+    return layer, [input_shapes[0][0], *layer['out_shape']]
 
-    return layer, [shape for shape in input_shapes[0]]
+
+@pytorch_handler('matmul', 'bmm')
+def parse_matmul_layer(operation, layer_name, input_names, input_shapes, node, class_object, data_reader, config):
+    if any(n.op == 'get_attr' for n in node.all_input_nodes):
+        raise ValueError(f'{operation} with a parameter or constant operand is not supported')
+    if len(input_names) == 1:
+        input_names = input_names + input_names
+        input_shapes = input_shapes + input_shapes
+    if len(input_names) != 2 or len(input_shapes) != 2:
+        raise ValueError(f'{operation} requires two non-constant inputs, got {len(input_names)}')
+    s0, s1 = input_shapes[0], input_shapes[1]
+    if len(s0) != 3 or len(s1) != 3:
+        raise ValueError(f'{operation} only supports rank-3 inputs (including batch), got {s0} and {s1}')
+    if s0[0] != s1[0] or s0[2] != s1[1]:
+        raise ValueError(f'{operation} shape mismatch: {s0} and {s1}')
+
+    equation = strip_batch_dim('bij,bjk->bik', einsum_dense=False)
+    layer = {
+        'class_name': 'Einsum',
+        'name': layer_name,
+        'inputs': input_names,
+        'inp0_shape': tuple(s0[1:]),
+        'inp1_shape': tuple(s1[1:]),
+    }
+    layer['equation'], layer['out_shape'] = _validate_einsum_expr(equation, layer['inp0_shape'], layer['inp1_shape'])
+    return layer, [s0[0], *layer['out_shape']]

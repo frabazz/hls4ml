@@ -1,6 +1,8 @@
 import numpy as np
 
+from hls4ml.converters.utils import is_depthwise_conv
 from hls4ml.model import ModelGraph
+from hls4ml.utils.config import resolve_pytorch_layout_config
 from hls4ml.utils.dependency import requires
 
 
@@ -84,9 +86,40 @@ def pytorch_handler(*args):
     return decorator
 
 
+def get_call_arg(node, position, name, default=None):
+    """Reads an argument of a traced function call, whether it was passed positionally or by keyword.
+
+    Args:
+        node: The traced call node.
+        position (int): Position of the argument in the call signature, counting the input tensor as position 0.
+        name (str): Keyword name of the argument.
+        default: Value to return if the argument was not passed.
+
+    Returns:
+        The argument value, or ``default`` if it was not passed.
+    """
+    if len(node.args) > position:
+        return node.args[position]
+    return node.kwargs.get(name, default)
+
+
+def get_input_nodes(node):
+    """Returns the input nodes of a traced call in argument order.
+
+    Unlike ``node.all_input_nodes``, a node passed more than once, as in ``x * x``, is listed once per use.
+    """
+    from torch.fx.node import map_arg
+
+    input_nodes = []
+    map_arg((node.args, node.kwargs), input_nodes.append)
+    return input_nodes
+
+
 # map names of operations between torch.nn and torch.nn.functionals
 layer_name_map = {
     'relu': 'ReLU',
+    'relu6': 'ReLU6',
+    'hardtanh': 'Hardtanh',
     'tanh': 'Tanh',
     'leaky_relu': 'LeakyReLU',
     'elu': 'ELU',
@@ -183,15 +216,32 @@ def parse_pytorch_model(config, verbose=True):
     i = 0  # count number of consts and use it in the name
     for node in traced_model.nodes:
         if node.name.split('_')[0] in merge_layers:
-            for arg in node.args:
+            for arg_idx, arg in enumerate(node.args):
                 if np.isscalar(arg):
-                    # add an input node with the constant value
+                    # add an input node with the constant value, in the position the scalar had in the call
                     new_node = traced_model.placeholder(name='const_' + str(i), type_expr=torch.Tensor, default_value=arg)
                     node.prepend(new_node)
-                    node.update_arg(1, new_node)
+                    node.update_arg(arg_idx, new_node)
                     i += 1
 
     traced_model.lint()
+
+    def resolve_getitem_source(node_name, visited=None):
+        """Recursively resolve nested getitem calls to find the actual source node."""
+        if visited is None:
+            visited = set()
+
+        if node_name in visited:
+            raise Exception(f'Circular reference detected in getitem chain: {node_name}')
+        visited.add(node_name)
+
+        for tmp_node in traced_model.nodes:
+            if tmp_node.name == node_name:
+                if 'getitem' in tmp_node.args[0].name:
+                    return resolve_getitem_source(tmp_node.args[0].name, visited)
+                else:
+                    return tmp_node.args[0]
+        raise Exception(f'Could not find source node for getitem: {node_name}')
 
     for node in traced_model.nodes:
         if node.op == 'call_module':
@@ -242,32 +292,20 @@ def parse_pytorch_model(config, verbose=True):
                 for arg in node.args:
                     if isinstance(arg, tuple):
                         for input in arg:
-                            input_shapes.append(output_shapes[str(input)])
-                            input_names.append(inputs_map.get(str(input), str(input)))
+                            source = input
+                            if hasattr(input, 'name') and 'getitem' in input.name:
+                                source = resolve_getitem_source(input.name)
+                            input_shapes.append(output_shapes[str(source)])
+                            input_names.append(inputs_map.get(str(source), str(source)))
                     else:
-                        input_shapes.append(output_shapes[str(arg)])
-                        input_names.append(inputs_map.get(str(arg), str(arg)))
+                        source = arg
+                        if hasattr(arg, 'name') and 'getitem' in arg.name:
+                            source = resolve_getitem_source(arg.name)
+                        input_shapes.append(output_shapes[str(source)])
+                        input_names.append(inputs_map.get(str(source), str(source)))
 
             # if a 'getitem' is the input to a node, step back in the graph to find the real source of the input
             elif 'getitem' in node.args[0].name:
-
-                def resolve_getitem_source(node_name, visited=None):
-                    """Recursively resolve nested getitem calls to find the actual source node."""
-                    if visited is None:
-                        visited = set()
-
-                    if node_name in visited:
-                        raise Exception(f'Circular reference detected in getitem chain: {node_name}')
-                    visited.add(node_name)
-
-                    for tmp_node in traced_model.nodes:
-                        if tmp_node.name == node_name:
-                            if 'getitem' in tmp_node.args[0].name:
-                                return resolve_getitem_source(tmp_node.args[0].name, visited)
-                            else:
-                                return tmp_node.args[0]
-                    raise Exception(f'Could not find source node for getitem: {node_name}')
-
                 source_node = resolve_getitem_source(node.args[0].name)
                 input_names = [inputs_map.get(str(source_node), str(source_node))]
                 input_shapes = [output_shapes[str(source_node)]]
@@ -278,8 +316,8 @@ def parse_pytorch_model(config, verbose=True):
             if 'Conv' in pytorch_class:
                 if not class_object.padding_mode == 'zeros':
                     raise Exception('Padding modes other than "zeros" not implemented yet')
-                if not class_object.groups == 1:
-                    raise Exception('Non-default options for groups not implemented yet')
+                if not (class_object.groups == 1 or is_depthwise_conv(class_object)):
+                    raise Exception('Non-default options for groups outside of depthwise convolution not implemented yet')
 
             # Process the layer
             layer, output_shape = layer_handlers[pytorch_class](
@@ -376,7 +414,8 @@ def parse_pytorch_model(config, verbose=True):
 
             layer_counter += 1
 
-            input_names = [inputs_map.get(str(i), str(i)) for i in node.all_input_nodes]
+            input_nodes = [resolve_getitem_source(i.name) if 'getitem' in i.name else i for i in get_input_nodes(node)]
+            input_names = [inputs_map.get(str(i), str(i)) for i in input_nodes]
             input_shapes = [list(output_shapes[str(i)]) for i in input_names]
 
             # Process the layer
@@ -434,7 +473,8 @@ def parse_pytorch_model(config, verbose=True):
 
             layer_counter += 1
 
-            input_names = [inputs_map.get(str(i), str(i)) for i in node.all_input_nodes]
+            input_nodes = [resolve_getitem_source(i.name) if 'getitem' in i.name else i for i in get_input_nodes(node)]
+            input_names = [inputs_map.get(str(i), str(i)) for i in input_nodes]
 
             # Process the layer
             input_shapes = [list(output_shapes[str(i)]) for i in input_names]
@@ -457,21 +497,27 @@ def parse_pytorch_model(config, verbose=True):
     if len(input_layers) == 0:
         input_layers = None
 
-    for layer in layer_list:
-        if layer['class_name'] == 'InputLayer':
-            continue
-        is_input = False
-        for lay in layer_list:
-            if 'inputs' not in lay.keys():
-                continue
-            if layer['name'] in lay['inputs']:
-                is_input = True
-        if not is_input:
-            output_layers.append(layer['name'])
+    # The outputs of the model are what forward() returns (flattened, in return order).
+    # A tensor returned more than once becomes a single output.
+    output_node = next(node for node in traced_model.nodes if node.op == 'output')
+    returned = []
+    torch.fx.node.map_arg(output_node.args[0], returned.append)  # flattens nested tuples/lists/dicts
+    input_names = {layer['name'] for layer in layer_list if layer['class_name'] == 'InputLayer'}
+    layer_names = {layer['name'] for layer in layer_list if layer['class_name'] != 'InputLayer'}
+    for ret in returned:
+        src = resolve_getitem_source(ret.name) if 'getitem' in ret.name else ret
+        name = inputs_map.get(str(src), str(src))
+        if name in input_names:
+            raise Exception(f'Model output {ret.name} is a model input, which is not supported as an output')
+        if name not in layer_names:
+            raise Exception(f'Model output {ret.name} does not map to an hls4ml layer')
+        if name not in output_layers:
+            output_layers.append(name)
     return layer_list, input_layers, output_layers
 
 
 @requires('_torch')
 def pytorch_to_hls(config):
+    resolve_pytorch_layout_config(config['HLSConfig'].setdefault('Model', {}))
     layer_list, input_layers, output_layers = parse_pytorch_model(config)
     return ModelGraph.from_layer_list(config, layer_list, inputs=input_layers, outputs=output_layers)

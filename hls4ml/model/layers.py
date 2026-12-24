@@ -17,7 +17,6 @@ from hls4ml.model.attributes import (
     WeightMapping,
 )
 from hls4ml.model.types import (
-    CompressedWeightVariable,
     ExponentPrecisionType,
     ExponentWeightVariable,
     FixedPrecisionType,
@@ -109,9 +108,19 @@ class Layer(Serializable):
 
             self._set_accum_t()
 
-            layer_config = self.model.config.get_layer_config(self)
-            for config_key, config_value in layer_config.items():
-                config_key = convert_to_snake_case(config_key)
+            # A setting given for the whole model applies to every layer that has it and does not have a value yet. A setting
+            # given for the layer type or the layer name overrides it.
+            model_config = self.model.config.get_config_value('HLSConfig').get('Model') or {}
+            model_values = {convert_to_snake_case(key): value for key, value in model_config.items()}
+            layer_config = {
+                attr.name: model_values[attr.name]
+                for attr in self.expected_attributes
+                if attr.configurable and attr.name not in self.attributes and attr.name in model_values
+            }
+            layer_config.update(self.model.config.get_layer_config(self))
+            for key, value in layer_config.items():
+                config_key = convert_to_snake_case(key)
+                config_value = value
                 if config_key.endswith('_t') and isinstance(
                     config_value, str
                 ):  # TODO maybe move this to __setitem__ of AttributeDict?
@@ -156,7 +165,8 @@ class Layer(Serializable):
             all_attributes[attr.name] = attr
 
         # Validate existing attributes
-        for attr_name, attr_value in self.attributes.items():
+        for attr_name, value in self.attributes.items():
+            attr_value = value
             if isinstance(attr_value, PrecisionType):
                 attr_value = self._wrap_precision_to_type(f'{self.name}_{attr_name}', attr_value)
                 self.set_attr(attr_name, attr_value)
@@ -165,9 +175,11 @@ class Layer(Serializable):
                 if not exp_attr.validate_value(attr_value):
                     raise Exception(
                         'Unexpected value of attribute "{}" of layer "{}" ({}). Expected {}, got {} ({})'.format(
-                            attr_name, self.name, self.class_name, exp_attr.value_type, type(attr_value), attr_value
+                            attr_name, self.name, self.class_name, exp_attr.describe_expected(), type(attr_value), attr_value
                         )
                     )
+                if isinstance(exp_attr, ChoiceAttribute):
+                    self.set_attr(attr_name, exp_attr.match(attr_value))
             else:
                 pass  # TODO layer contains attribute that is not expected. we can log this for debugging
 
@@ -192,17 +204,19 @@ class Layer(Serializable):
 
     def _set_accum_t(self):
         """Set the accumulator, but don't overwrite an existing one"""
-        if self.get_attr('accum_t') is None:
-            has_accum_t = any(a for a in self.expected_attributes if a.name == 'accum_t' and isinstance(a, TypeAttribute))
-            if has_accum_t:
-                accum_t = NamedType(*reversed(self.model.config.get_precision(self, 'accum')))
-                self.set_attr('accum_t', accum_t)
+        self._set_type_t('accum')
 
     def _set_type_t(self, name):
-        has_type_t = any(a for a in self.expected_attributes if a.name == name + '_t' and isinstance(a, TypeAttribute))
-        if has_type_t:
-            type_t = NamedType(*reversed(self.model.config.get_precision(self, name)))
-            self.set_attr(name + '_t', type_t)
+        """Set the precision, but don't overwrite an existing one"""
+        if self.get_attr(f'{name}_t') is None:
+            type_attr = next(
+                (a for a in self.expected_attributes if a.name == name + '_t' and isinstance(a, TypeAttribute)), None
+            )
+            if type_attr is not None:
+                precision, type_name = self.model.config.get_precision(self, name)
+                # The model-wide default does not override the attribute's own default, which is applied later
+                if type_name != 'model_default_t' or type_attr.default is None:
+                    self.set_attr(name + '_t', NamedType(type_name, precision))
 
     def get_input_node(self, input_name=None):
         if input_name is None:
@@ -278,10 +292,8 @@ class Layer(Serializable):
 
         self.set_attr(out_name, out)
 
-    def add_weights(self, quantizer=None, compression=False):
-        self.add_weights_variable(
-            name='weight', var_name='w{index}', data='weight', quantizer=quantizer, compression=compression
-        )
+    def add_weights(self, quantizer=None):
+        self.add_weights_variable(name='weight', var_name='w{index}', data='weight', quantizer=quantizer)
 
     def add_bias(self, quantizer=None):
         data = self.get_attr('bias_data', None)
@@ -303,9 +315,13 @@ class Layer(Serializable):
             name='bias', var_name='b{index}', type_name=type_name, precision=precision, data=data, quantizer=quantizer
         )
 
-    def add_weights_variable(
-        self, name, var_name=None, type_name=None, precision=None, data=None, quantizer=None, compression=False
-    ):
+    def _get_po2_bias_precision(self, po2_precision, data):
+        if 'bias' in (self.get_attr('external_parameters') or ()):
+            # Other values can be loaded later
+            return po2_precision.range_precision()
+        return po2_precision.value_precision(data)
+
+    def add_weights_variable(self, name, var_name=None, type_name=None, precision=None, data=None, quantizer=None):
         if var_name is None:
             var_name = name + '{index}'
 
@@ -330,21 +346,12 @@ class Layer(Serializable):
             precision = quantizer.hls_type
             type_name = name + '{index}_t'
             data = quantizer(data)
-            if isinstance(quantizer.hls_type, ExponentPrecisionType):
+            if isinstance(quantizer.hls_type, ExponentPrecisionType) and 'bias' in name:
+                precision = self._get_po2_bias_precision(quantizer.hls_type, data)
+            elif isinstance(quantizer.hls_type, ExponentPrecisionType):
                 exponent_type = True
 
-        if compression:
-            # TODO reuse factor may not be available here
-            var = CompressedWeightVariable(
-                var_name,
-                type_name=type_name,
-                precision=precision,
-                quantizer=quantizer,
-                data=data,
-                reuse_factor=self.get_attr('reuse_factor', 1),
-                index=self.index,
-            )
-        elif exponent_type:
+        if exponent_type:
             var = ExponentWeightVariable(
                 var_name, type_name=type_name, precision=precision, quantizer=quantizer, data=data, index=self.index
             )
@@ -473,7 +480,7 @@ class Reshape(Layer):
         # take care of -1 shapes
         shape = self._infer_output_shape(input_shape, target_shape)
 
-        # update the target shape with chnges from above
+        # update the target shape with changes from above
         self.set_attr('target_shape', shape)
 
         self.add_output_variable(shape)
@@ -495,13 +502,16 @@ class Dense(Layer):
         WeightAttribute('bias'),
         TypeAttribute('weight'),
         TypeAttribute('bias'),
+        ConfigurableAttribute(
+            'external_parameters', value_type=typing.Sequence, default=(), description=descriptions.external_parameters
+        ),
     ]
 
     def initialize(self):
         shape = list(self.get_input_variable().shape)
         shape[-1] = self.attributes['n_out']
         self.add_output_variable(shape)
-        self.add_weights(quantizer=self.get_attr('weight_quantizer'), compression=self.model.config.get_compression(self))
+        self.add_weights(quantizer=self.get_attr('weight_quantizer'))
         self.add_bias(quantizer=self.get_attr('bias_quantizer'))
 
 
@@ -537,6 +547,9 @@ class Conv1D(Layer):
         WeightAttribute('bias'),
         TypeAttribute('weight'),
         TypeAttribute('bias'),
+        ConfigurableAttribute(
+            'external_parameters', value_type=typing.Sequence, default=(), description=descriptions.external_parameters
+        ),
     ]
 
     def initialize(self):
@@ -642,6 +655,9 @@ class Conv2D(Layer):
         WeightAttribute('bias'),
         TypeAttribute('weight'),
         TypeAttribute('bias'),
+        ConfigurableAttribute(
+            'external_parameters', value_type=typing.Sequence, default=(), description=descriptions.external_parameters
+        ),
     ]
 
     def initialize(self):
@@ -689,21 +705,29 @@ class Conv2DBatchnorm(Conv2D):
     def initialize(self):
         super().initialize()
         folded_weights, folded_bias = self._get_folded_weights()
+        weight_q = self.get_attr('weight_quantizer')
         if self.model.config.is_resource_strategy(self) and self.model.config.backend.name in [
             'Vivado',
             'VivadoAccelerator',
             'Catapult',
         ]:
             self.weights['weight'].data_unquantized = np.transpose(folded_weights, axes=[3, 0, 1, 2])
-            self.weights['weight'].data = self.get_attr('weight_quantizer')(self.weights['weight'].data_unquantized)
-
         else:
             self.weights['weight'].data_unquantized = folded_weights
-            self.weights['weight'].data = self.get_attr('weight_quantizer')(folded_weights)
+        if weight_q is not None:
+            self.weights['weight'].data = weight_q(self.weights['weight'].data_unquantized)
+        else:
+            self.weights['weight'].data = self.weights['weight'].data_unquantized
         self.weights['bias'].data_unquantized = folded_bias
         bias_q = self.get_attr('bias_quantizer')
         if bias_q is not None:
             self.weights['bias'].data = bias_q(folded_bias)
+            if isinstance(bias_q.hls_type, ExponentPrecisionType):
+                self.weights['bias'].update_precision(
+                    self._get_po2_bias_precision(bias_q.hls_type, self.weights['bias'].data)
+                )
+        else:
+            self.weights['bias'].data = folded_bias
 
 
 class SeparableConv2D(Layer):
@@ -797,6 +821,64 @@ class DepthwiseConv2D(Conv2D):
         self.add_bias(quantizer=self.get_attr('bias_quantizer'))
 
 
+class Conv1DTranspose(Layer):
+    _expected_attributes = [
+        Attribute('in_width'),
+        Attribute('out_width'),
+        Attribute('n_chan'),
+        Attribute('n_filt'),
+        Attribute('filt_width'),
+        Attribute('stride_width'),
+        Attribute('dilation_width', default=1),
+        Attribute('crop_left'),
+        WeightAttribute('weight'),
+        WeightAttribute('bias'),
+        TypeAttribute('weight'),
+        TypeAttribute('bias'),
+    ]
+
+    def initialize(self):
+        if self.get_attr('data_format') == 'channels_last':
+            shape = [self.attributes['out_width'], self.attributes['n_filt']]
+        else:
+            shape = [self.attributes['n_filt'], self.attributes['out_width']]
+        self.add_output_variable(shape)
+        self.add_weights(quantizer=self.get_attr('weight_quantizer'))
+        self.add_bias(quantizer=self.get_attr('bias_quantizer'))
+
+
+class Conv2DTranspose(Layer):
+    _expected_attributes = [
+        Attribute('in_height'),
+        Attribute('in_width'),
+        Attribute('out_height'),
+        Attribute('out_width'),
+        Attribute('n_chan'),
+        Attribute('n_filt'),
+        Attribute('filt_height'),
+        Attribute('filt_width'),
+        Attribute('stride_height'),
+        Attribute('stride_width'),
+        Attribute('dilation_height', default=1),
+        Attribute('dilation_width', default=1),
+        Attribute('crop_top'),
+        Attribute('crop_left'),
+        WeightAttribute('weight'),
+        WeightAttribute('bias'),
+        TypeAttribute('weight'),
+        TypeAttribute('bias'),
+    ]
+
+    def initialize(self):
+        if self.get_attr('data_format') == 'channels_last':
+            shape = [self.attributes['out_height'], self.attributes['out_width'], self.attributes['n_filt']]
+        else:
+            shape = [self.attributes['n_filt'], self.attributes['out_height'], self.attributes['out_width']]
+        self.add_output_variable(shape)
+        self.add_weights(quantizer=self.get_attr('weight_quantizer'))
+        self.add_bias(quantizer=self.get_attr('bias_quantizer'))
+
+
 class Pooling1D(Layer):
     _expected_attributes = [
         Attribute('n_in'),
@@ -851,11 +933,17 @@ class GlobalPooling1D(Layer):
     _expected_attributes = [
         Attribute('n_in'),
         Attribute('n_filt'),
+        Attribute('keepdims', value_type=bool, default=False),
         ChoiceAttribute('pool_op', ['Max', 'Average'], configurable=False),
     ]
 
     def initialize(self):
-        shape = [self.attributes['n_filt']]
+        # get_attr with a default: initialize() runs before defaults of expected attributes are
+        # applied, and not every frontend sets 'keepdims'
+        if self.get_attr('keepdims', False):
+            shape = [1, self.attributes['n_filt']]
+        else:
+            shape = [self.attributes['n_filt']]
         self.add_output_variable(shape)
         self.set_attr('pool_op', self.get_attr('class_name').split('Pooling')[0].replace('Global', ''))
 
@@ -865,11 +953,15 @@ class GlobalPooling2D(Layer):
         Attribute('in_height'),
         Attribute('in_width'),
         Attribute('n_filt'),
+        Attribute('keepdims', value_type=bool, default=False),
         ChoiceAttribute('pool_op', ['Max', 'Average'], configurable=False),
     ]
 
     def initialize(self):
-        shape = [self.attributes['n_filt']]
+        if self.get_attr('keepdims', False):
+            shape = [1, 1, self.attributes['n_filt']]
+        else:
+            shape = [self.attributes['n_filt']]
         self.add_output_variable(shape)
         self.set_attr('pool_op', self.get_attr('class_name').split('Pooling')[0].replace('Global', ''))
 
@@ -965,6 +1057,9 @@ class Activation(Layer):
         if 'n_in' not in self.attributes:
             self.set_attr('n_in', self.get_input_variable().size())
 
+        # set the needed types if needed
+        self._set_type_t('table')
+
 
 class ParametrizedActivation(Activation):
     _expected_attributes = [
@@ -1030,6 +1125,15 @@ class PReLU(Activation):
 class Softmax(Activation):
     def initialize(self):
         super().initialize()
+
+        # A standalone Keras Softmax layer arrives as 'Softmax'
+        self.set_attr('activation', self.get_attr('activation').lower())
+
+        # set the needed types if needed
+        self._set_type_t('exp_table')
+        self._set_type_t('inv_table')
+        self._set_type_t('inv_inp')
+        self._set_type_t('inp_norm')
 
 
 class TernaryTanh(Activation):
@@ -1146,6 +1250,30 @@ class SNNReadout(Layer):
         self._set_type_t('membrane')
 
 
+class StreamingSNN(Layer):
+    _expected_attributes = [
+        Attribute('n_steps'),
+        ChoiceAttribute('family', choices=['dense', 'conv'], configurable=False),
+        Attribute('stages', value_type=list),
+        TypeAttribute('weight'),
+        TypeAttribute('bias'),
+        TypeAttribute('accum', default=FixedPrecisionType(24, 12), description=descriptions.accum_type),
+        TypeAttribute('membrane', default=FixedPrecisionType(24, 12)),
+    ]
+
+    def initialize(self):
+        self.add_output_variable([1])
+        self._set_type_t('weight')
+        self._set_type_t('bias')
+        self._set_type_t('membrane')
+
+    def serialize_state(self):
+        # The serializer replaces the arrays in the stage dicts with file references, so it gets copies of the dicts
+        state = super().serialize_state()
+        state['attributes']['stages'] = [dict(stage) for stage in self.get_attr('stages')]
+        return state
+
+
 class BatchNormOnnx(Layer):
     """
     A transient layer formed from ONNX BatchNormalization that gets converted to
@@ -1158,7 +1286,6 @@ class BatchNormOnnx(Layer):
         self.add_output_variable(shape)
 
 
-# TODO:  We currently seem to ignore the quantizers to mean, variance, etc.
 class BatchNormalization(Layer):
     _expected_attributes = [
         Attribute('n_in'),
@@ -1177,23 +1304,30 @@ class BatchNormalization(Layer):
         self.add_output_variable(shape)
 
         if self.get_attr('scale_data') is None:
-            gamma = self.get_attr('gamma_data')
-            var = self.get_attr('variance_data')
+            gamma = self.quantized_data('gamma') if self.get_attr('use_gamma') else self.get_attr('gamma_data')
+            var = self.quantized_data('variance')
             scale = gamma / np.sqrt(var + self.get_attr('epsilon'))
+            if self.get_attr('inverse_quantizer') is not None:
+                scale = self.get_attr('inverse_quantizer')(scale)
             self.add_weights_variable(name='scale', var_name='s{index}', data=scale)
         else:
             self.add_weights_variable(name='scale', var_name='s{index}')
 
         if self.get_attr('bias_data') is None:
-            beta = self.get_attr('beta_data')
-            mean = self.get_attr('mean_data')
+            beta = self.quantized_data('beta') if self.get_attr('use_beta') else self.get_attr('beta_data')
+            mean = self.quantized_data('mean')
             bias = beta - scale * mean
             self.add_weights_variable(name='bias', var_name='b{index}', data=bias)
         else:
             self.add_weights_variable(name='bias', var_name='b{index}')
 
+    def quantized_data(self, name):
+        quantizer = self.get_attr(f'{name}_quantizer')
+        data = self.get_attr(f'{name}_data')
+        return data if quantizer is None else quantizer(data)
 
-# TODO:  discuss whether this should be renamed to soemthing more descriptive, and whether the class hierarchy makes sense
+
+# TODO:  discuss whether this should be renamed to something more descriptive, and whether the class hierarchy makes sense
 class ApplyAlpha(BatchNormalization):
     """A custom layer to scale the output of a QDense layer which used 'alpha != 1'
     Inference computation uses BatchNormalization methods"""
@@ -1456,22 +1590,23 @@ class SimpleRNN(Layer):
 
         if self.attributes['return_state']:
             state_shape = [self.attributes['n_out']]
-            state_dims = [f'N_OUT_{self.index}']
             self.add_output_variable(
-                state_shape, state_dims, out_name=self.outputs[1], var_name='layer{index}_h', type_name='layer{index}_h_t'
+                state_shape, out_name=self.outputs[1], var_name='layer{index}_h', type_name='layer{index}_h_t'
             )
             self.add_output_variable(
-                state_shape, state_dims, out_name=self.outputs[2], var_name='layer{index}_c', type_name='layer{index}_c_t'
+                state_shape, out_name=self.outputs[2], var_name='layer{index}_c', type_name='layer{index}_c_t'
             )
 
         # weights
-        self.add_weights()
+        self.add_weights(quantizer=self.get_attr('weight_quantizer'))
 
         # recurrent weights
-        self.add_weights_variable(name='recurrent_weight', var_name='wr{index}')
+        self.add_weights_variable(
+            name='recurrent_weight', var_name='wr{index}', quantizer=self.get_attr('recurrent_weight_quantizer')
+        )
 
         # biases
-        self.add_weights_variable(name='bias', var_name='b{index}')
+        self.add_weights_variable(name='bias', var_name='b{index}', quantizer=self.get_attr('bias_quantizer'))
         if 'pytorch' in self.attributes.keys():
             self.add_weights_variable(name='recurrent_bias', var_name='br{index}')
 
@@ -1506,23 +1641,27 @@ class LSTM(Layer):
 
         if self.attributes['return_state']:
             state_shape = [self.attributes['n_out']]
-            state_dims = [f'N_OUT_{self.index}']
             self.add_output_variable(
-                state_shape, state_dims, out_name=self.outputs[1], var_name='layer{index}_h', type_name='layer{index}_h_t'
+                state_shape, out_name=self.outputs[1], var_name='layer{index}_h', type_name='layer{index}_h_t'
             )
             self.add_output_variable(
-                state_shape, state_dims, out_name=self.outputs[2], var_name='layer{index}_c', type_name='layer{index}_c_t'
+                state_shape, out_name=self.outputs[2], var_name='layer{index}_c', type_name='layer{index}_c_t'
             )
 
         # weights
-        self.add_weights()
+        self.add_weights(quantizer=self.get_attr('weight_quantizer'))
 
         # recurrent weights
         recurrent_weight = self.get_attr('recurrent_weight_data')
-        self.add_weights_variable(name='recurrent_weight', var_name='wr{index}', data=recurrent_weight)
+        self.add_weights_variable(
+            name='recurrent_weight',
+            var_name='wr{index}',
+            data=recurrent_weight,
+            quantizer=self.get_attr('recurrent_weight_quantizer'),
+        )
 
         # biases
-        self.add_weights_variable(name='bias', var_name='b{index}')
+        self.add_weights_variable(name='bias', var_name='b{index}', quantizer=self.get_attr('bias_quantizer'))
 
         if 'pytorch' in self.attributes.keys():
             self.add_weights_variable(name='recurrent_bias', var_name='br{index}')
@@ -1562,23 +1701,24 @@ class GRU(Layer):
 
         if self.attributes['return_state']:
             state_shape = [self.attributes['n_out']]
-            state_dims = [f'N_OUT_{self.index}']
             self.add_output_variable(
-                state_shape, state_dims, out_name=self.outputs[1], var_name='layer{index}_h', type_name='layer{index}_h_t'
+                state_shape, out_name=self.outputs[1], var_name='layer{index}_h', type_name='layer{index}_h_t'
             )
             self.add_output_variable(
-                state_shape, state_dims, out_name=self.outputs[2], var_name='layer{index}_c', type_name='layer{index}_c_t'
+                state_shape, out_name=self.outputs[2], var_name='layer{index}_c', type_name='layer{index}_c_t'
             )
 
         # weights
-        self.add_weights()
+        self.add_weights(quantizer=self.get_attr('weight_quantizer'))
 
         # recurrent weights
-        self.add_weights_variable(name='recurrent_weight', var_name='wr{index}')
+        self.add_weights_variable(
+            name='recurrent_weight', var_name='wr{index}', quantizer=self.get_attr('recurrent_weight_quantizer')
+        )
 
         # biases
-        self.add_weights_variable(name='bias', var_name='b{index}')
-        self.add_weights_variable(name='recurrent_bias', var_name='br{index}')
+        self.add_weights_variable(name='bias', var_name='b{index}', quantizer=self.get_attr('bias_quantizer'))
+        self.add_weights_variable(name='recurrent_bias', var_name='br{index}', quantizer=self.get_attr('bias_quantizer'))
 
 
 class TimeDistributed(Layer):
@@ -1867,7 +2007,7 @@ class EinsumDense(Layer):
     def initialize(self):
         out_shape = self.attributes['out_shape']
         self.add_output_variable(list(out_shape))
-        self.add_weights(compression=self.model.config.get_compression(self))
+        self.add_weights()
         self.add_bias()
 
 
@@ -1891,6 +2031,96 @@ class DACombinational(Layer):
         self.add_output_variable(shape)
 
 
+class SparseInputReduce(Layer):
+    _expected_attributes = [
+        Attribute('in_height'),
+        Attribute('in_width'),
+        Attribute('n_chan'),
+        Attribute('n_sparse'),
+        Attribute('threshold', value_type=float),
+        Attribute('hash_bits', value_type=int, default=10),
+    ]
+
+    def initialize(self):
+        shape = [self.attributes['n_sparse'] * self.attributes['n_chan']]
+        self.add_output_variable(shape)
+
+
+class SparseConv2D(Layer):
+    _expected_attributes = [
+        Attribute('n_sparse'),
+        Attribute('n_chan'),
+        Attribute('n_filt'),
+        Attribute('kernel_size'),
+        WeightAttribute('weight'),
+        WeightAttribute('bias'),
+        TypeAttribute('weight'),
+        TypeAttribute('bias'),
+        TypeAttribute('accum'),
+    ]
+
+    def initialize(self):
+        shape = [self.attributes['n_sparse'] * self.attributes['n_filt']]
+        self.add_output_variable(shape)
+        self.add_weights(quantizer=self.get_attr('weight_quantizer'))
+        self.add_bias(quantizer=self.get_attr('bias_quantizer'))
+
+    def add_bias(self, quantizer=None):
+        data = self.get_attr('bias_data', None)
+        precision = None
+        type_name = None
+        if data is None:
+            data = np.zeros(self.attributes['n_filt'])
+            precision = IntegerPrecisionType(width=1, signed=False)
+            type_name = 'bias{index}_t'
+            quantizer = None
+        self.add_weights_variable(
+            name='bias', var_name='b{index}', type_name=type_name, precision=precision, data=data, quantizer=quantizer
+        )
+
+
+class SparseActivation(Layer):
+    _expected_attributes = [
+        Attribute('n_sparse'),
+        Attribute('n_chan'),
+        Attribute('activation', value_type=str),
+    ]
+
+    def initialize(self):
+        shape = [self.attributes['n_sparse'] * self.attributes['n_chan']]
+        self.add_output_variable(shape)
+
+
+class SparsePooling2D(Layer):
+    _expected_attributes = [
+        Attribute('n_sparse'),
+        Attribute('n_chan'),
+        Attribute('in_height'),
+        Attribute('in_width'),
+        Attribute('pool_height'),
+        Attribute('pool_width'),
+        Attribute('pool_op', value_type=str, default='avg'),  # 'avg' or 'max'
+        TypeAttribute('accum'),
+    ]
+
+    def initialize(self):
+        shape = [self.attributes['n_sparse'] * self.attributes['n_chan']]
+        self.add_output_variable(shape)
+
+
+class SparseFlatten(Layer):
+    _expected_attributes = [
+        Attribute('n_sparse'),
+        Attribute('n_chan'),
+        Attribute('out_height'),
+        Attribute('out_width'),
+    ]
+
+    def initialize(self):
+        shape = [self.attributes['out_height'] * self.attributes['out_width'] * self.attributes['n_chan']]
+        self.add_output_variable(shape)
+
+
 layer_map = {
     'Input': Input,
     'InputLayer': Input,
@@ -1899,12 +2129,14 @@ layer_map = {
     'QActivation': Activation,
     'LeakyReLU': ParametrizedActivation,
     'ThresholdedReLU': ParametrizedActivation,
+    'ClippedReLU': ParametrizedActivation,
     'ELU': ParametrizedActivation,
     'PReLU': PReLU,
     'Softmax': Softmax,
     'IFNeuron': IFNeuron,
     'LIFNeuron': LIFNeuron,
     'SNNReadout': SNNReadout,
+    'StreamingSNN': StreamingSNN,
     'TernaryTanh': TernaryTanh,
     'HardActivation': HardActivation,
     'Reshape': Reshape,
@@ -1926,6 +2158,10 @@ layer_map = {
     'QSeparableConv2D': SeparableConv2D,
     'DepthwiseConv2D': DepthwiseConv2D,
     'QDepthwiseConv2D': DepthwiseConv2D,
+    'Conv1DTranspose': Conv1DTranspose,
+    'Conv2DTranspose': Conv2DTranspose,
+    'QConv1DTranspose': Conv1DTranspose,
+    'QConv2DTranspose': Conv2DTranspose,
     'BatchNormalization': BatchNormalization,
     'QBatchNormalization': BatchNormalization,
     'MaxPooling1D': Pooling1D,
@@ -1972,6 +2208,12 @@ layer_map = {
     # TensorFlow-specific layers:
     'BiasAdd': BiasAdd,
     'DACombinational': DACombinational,
+    # Sparsepixels layers:
+    'SparseInputReduce': SparseInputReduce,
+    'SparseConv2D': SparseConv2D,
+    'SparseActivation': SparseActivation,
+    'SparsePooling2D': SparsePooling2D,
+    'SparseFlatten': SparseFlatten,
 }
 
 

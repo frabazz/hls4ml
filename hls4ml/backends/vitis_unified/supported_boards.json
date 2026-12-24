@@ -1,0 +1,61 @@
+{
+  "zcu102": {
+    "part": "xczu9eg-ffvb1156-2-e",
+    "axi_master": {
+      "platform_file": "base_platforms/xilinx_zcu102_base_202320_1/xilinx_zcu102_base_202320_1.xpfm"
+    },
+    "axi_stream": {
+      "platform_generator_tcl": "zcu102/tcl_scripts/create_xsa.tcl",
+      "platform_output"       : "zcu102/tcl_scripts/output/zcu102_axi_stream_platform.xsa"
+    }
+  },
+  "kv260": {
+    "part": "xck26-sfvc784-2LV-c",
+    "axi_master": {
+      "platform_generator_tcl": "kv260/tcl_scripts/create_xsa.tcl",
+      "platform_output"       : "kv260/tcl_scripts/output/kv260_axi_all_platform.xsa"
+    },
+    "axi_stream": {
+      "platform_generator_tcl": "kv260/tcl_scripts/create_xsa.tcl",
+      "platform_output"       : "kv260/tcl_scripts/output/kv260_axi_all_platform.xsa"
+    }
+  },
+  "alveo-u55c": {
+    "part": "xcu55c-fsvh2892-2L-e",
+    "memory": {"type": "HBM", "banks": 32},
+    "kernel_slr": "SLR2",
+    "axi_master": {
+      "platform_file": "${PLATFORM_REPO_PATHS}/xilinx_u55c_gen3x16_xdma_3_202210_1/xilinx_u55c_gen3x16_xdma_3_202210_1.xpfm"
+    }
+  },
+  "alveo-u50": {
+    "part": "xcu50-fsvh2104-2-e",
+    "memory": {"type": "HBM", "banks": 32},
+    "axi_master": {
+      "platform_file": "${PLATFORM_REPO_PATHS}/xilinx_u50_gen3x16_xdma_5_202210_1/xilinx_u50_gen3x16_xdma_5_202210_1.xpfm"
+    }
+  },
+  "alveo-u280": {
+    "part": "xcu280-fsvh2892-2L-e",
+    "memory": {"type": "HBM", "banks": 32},
+    "axi_master": {
+      "platform_file": "${PLATFORM_REPO_PATHS}/xilinx_u280_gen3x16_xdma_1_202211_1/xilinx_u280_gen3x16_xdma_1_202211_1.xpfm"
+    }
+  },
+  "alveo-u200": {
+    "part": "xcu200-fsgd2104-2-e",
+    "memory": {"type": "DDR", "banks": 4, "slr_banks": {"SLR0": 0, "SLR1": 2, "SLR2": 3}},
+    "kernel_slr": "SLR0",
+    "axi_master": {
+      "platform_file": "${PLATFORM_REPO_PATHS}/xilinx_u200_gen3x16_xdma_2_202110_1/xilinx_u200_gen3x16_xdma_2_202110_1.xpfm"
+    }
+  },
+  "alveo-u250": {
+    "part": "xcu250-figd2104-2L-e",
+    "memory": {"type": "DDR", "banks": 4, "slr_banks": {"SLR0": 0, "SLR1": 1, "SLR2": 2, "SLR3": 3}},
+    "kernel_slr": "SLR0",
+    "axi_master": {
+      "platform_file": "${PLATFORM_REPO_PATHS}/xilinx_u250_gen3x16_xdma_4_1_202210_1/xilinx_u250_gen3x16_xdma_4_1_202210_1.xpfm"
+    }
+  }
+}

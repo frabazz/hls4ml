@@ -64,8 +64,10 @@ register_flow(
 register_flow(
     'convert',
     [
+        'layout_inference',
         'channels_last_converter',
         'separable_to_depthwise_and_conv',
+        'convert_sparse_flatten',
         'remove_transpose_before_flatten',
         'remove_nop_transpose',
         'remove_single_channel_transpose',
@@ -85,11 +87,11 @@ register_flow(
         'propagate_snn_readout_window_size',
         'eliminate_linear_activation',
         'merge_linear_activation',
-        # many of the above optimzers need to be done before this
+        # many of the above optimizers need to be done before this
         'infer_precision_types',
     ],
     requires=['parse_qonnx'],
-)  # TODO Maybe not all QKeras optmizers belong here?
+)  # TODO Maybe not all QKeras optimizers belong here?
 
 register_flow(
     'optimize',
@@ -98,3 +100,5 @@ register_flow(
     ],
     requires=['convert'],
 )
+
+register_flow('check_support', ['check_supported_features'], requires=['optimize'])

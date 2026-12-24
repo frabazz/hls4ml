@@ -19,7 +19,7 @@ The Python API approach is recommended for most users as there are more utilitie
 
 ..
   *
-  For developers, you might also want to checkout this section: `Detailed configuration in converted hls codes <#detailed-configuration-in-converted-hls-codes>`_.
+  For developers, you might also want to check out this section: `Detailed configuration in converted hls codes <#detailed-configuration-in-converted-hls-codes>`_.
   *Broken link*
 
 ----
@@ -54,7 +54,7 @@ for Keras models:
         model,
         granularity='name',
         default_precision='fixed<16,6>',
-        backend='oneAPI')
+        backend='Altera')
 
 or for PyTorch models:
 
@@ -68,7 +68,7 @@ or for PyTorch models:
         backend='Catapult')
 
 
-The ``name`` granularity includes per-layer configuration based on the model. A ``'name'`` granularity is generally recommended because it allows for more turning, and also because it allows
+The ``name`` granularity includes per-layer configuration based on the model. A ``'name'`` granularity is generally recommended because it allows for more tuning, and also because it allows
 for automatic setting of precisions.  The layer-level precisions with the ``'name'`` granularity default to ``'auto'``, which means that hls4ml will try to set it automatically
 (see :ref:`Automatic precision inference`). Note that layer-level settings take precedence over model-level settings. A ``'name'`` granularity is required for QKeras
 and QONNX model parsing. Passing the backend to these functions is recommended because some configuration options depend on the backend. See :py:class:`~hls4ml.utils.config.config_from_keras_model`
@@ -90,7 +90,7 @@ Or to set the precision of a specific layer's weight:
 
    config['LayerName']['fc1']['Precision']['weight'] = 'fixed<8,4>'
 
-To better understand how the configuration hierachy works, refer to the next section for more details.
+To better understand how the configuration hierarchy works, refer to the next section for more details.
 
 Finally, one then uses the configuration to create an hls model:
 
@@ -130,7 +130,8 @@ It looks like this:
    InputData: keras/KERAS_3layer_input_features.dat
    OutputPredictions: keras/KERAS_3layer_predictions.dat
 
-   # Backend section (Vivado backend)
+   # Backend section (Vitis backend)
+   Backend: Vitis
    Part: xcvu13p-flga2577-2-e
    ClockPeriod: 5
    IOType: io_parallel # options: io_parallel/io_stream
@@ -144,29 +145,28 @@ It looks like this:
        Dense:
          ReuseFactor: 2
          Strategy: Resource
-         Compression: True
 
 There are a number of configuration options that you have.  Let's go through them.  You have basic setup parameters:
 
 
 * **OutputDir**\ : the output directory where you want your HLS project to appear
 * **ProjectName**\ : the name of the HLS project IP that is produced
-* **KerasJson/KerasH5**\ : for Keras, the model architecture and weights are stored in a ``json`` and ``h5`` file.  The path to those files are required here.
+* **KerasJson/KerasH5**\ : for Keras, the model architecture and weights are stored in a ``json`` and ``h5`` file.  The path to those files is required here.
   We also support keras model's file obtained just from ``model.save()``. In this case you can just supply the ``h5`` file in ``KerasH5:`` field.
 * **InputData/OutputPredictions**\ : path to your input/predictions of the model. If none is supplied, then hls4ml will create artificial data for simulation. The data used above in the example can be found `here <https://cernbox.cern.ch/index.php/s/2LTJVVwCYFfkg59>`__. We also support ``npy`` data files. We welcome suggestions on more input data types to support.
 
-The backend-specific section of the configuration depends on the backend. You can get a starting point for the necessary settings using, for example `hls4ml.templates.get_backend('Vivado').create_initial_config()`.
-For Vivado backend the options are:
+The backend-specific section of the configuration depends on the backend. You can get a starting point for the necessary settings using, for example, ``hls4ml.backends.get_backend('Vitis').create_initial_config()``.
+For the Vitis backend, the options are:
 
 * **Part**\ : the particular FPGA part number that you are considering, here it's a Xilinx Virtex UltraScale+ VU13P FPGA
 * **ClockPeriod**\ : the clock period, in ns, at which your algorithm runs
   Then you have some optimization parameters for how your algorithm runs:
-* **IOType**\ : your options are ``io_parallel`` or ``io_stream`` which defines how data is transferred into and out of the HLS model IP, and how the data is transferred between layers. For ``io_parallel``, data are directly wired between layers fully in parallel. For ``io_stream``, HLS streams are used, which instantiates as stateful FIFO buffers, effectively decouples the producer and consumer (upstream and downstream in a neural network) and removing the need of a global state machine coordinating the exact timing for io operations. This is particular useful with the DATAFLOW pipeline style. For more information, see `here <https://docs.xilinx.com/r/en-US/ug1399-vitis-hls/pragma-HLS-stream>`__.
+* **IOType**\ : your options are ``io_parallel`` or ``io_stream`` which defines how data is transferred into and out of the HLS model IP, and how the data is transferred between layers. For ``io_parallel``, data are directly wired between layers fully in parallel. For ``io_stream``, HLS streams are used, which are instantiated as stateful FIFO buffers, effectively decoupling the producer and consumer (upstream and downstream in a neural network) and removing the need for a global state machine coordinating the exact timing for io operations. This is particularly useful with the DATAFLOW pipeline style. For more information, see `here <https://docs.xilinx.com/r/en-US/ug1399-vitis-hls/pragma-HLS-stream>`__.
   * **HLSConfig**\: the detailed configuration of precision and parallelism, including:
 
   * **ReuseFactor**\ : in the case that you are pipelining, this defines the pipeline interval or initiation interval
-  * **ParallelizationFactor**\ : The number of output "pixels" to compute in parallel in convolutional layers. Increasing this parameter results in significant increase in resources required on the FPGA.
-  * **Strategy**\ : Optimization strategy on FPGA, either "Latency", "Resource", "distributed_arithmetic" (or "da"), or "Unrolled". If none is supplied then hl4ml uses "Latency" as default. Note that a reuse factor must be 1 if using "distributed_arithmetic", and should be larger than 1 when using "resource" or "unrolled" strategy.
+  * **ParallelizationFactor**\ : The number of output "pixels" to compute in parallel in convolutional layers. Increasing this parameter results in a significant increase in resources required on the FPGA.
+  * **Strategy**\ : Optimization strategy on FPGA, either "Latency", "Resource", "distributed_arithmetic" (or "da"), "Unrolled", or "Fused". If none is supplied then hls4ml uses "Latency" as default. Note that a reuse factor must be 1 if using "distributed_arithmetic", and should be larger than 1 when using "resource", "unrolled" or "fused" strategies.
   * **PipelineStyle**\ : Set the top level pipeline style. Valid options are "auto", "pipeline" and "dataflow". If unspecified, it defaults to "auto".
   * **PipelineInterval**\ : Optionally override the desired initiation interval of the design. Only valid in combination with "pipeline" style. If unspecified, it is left to the compiler to decide, ideally matching the largest reuse factor of the network.
   * **Precision**\ : this defines the precision of your inputs, outputs, weights and biases. It is denoted by ``fixed<X,Y>``\ , where ``Y`` is the number of bits representing the signed number above the binary point (i.e. the integer part), and ``X`` is the total number of bits. Additionally, integers in the type (\ ``int<N>``\ , where ``N`` is a bit-size from 1 to 1024) can also be used. The format follows ``ap_fixed`` and ``ap_int`` conventions. You have a chance to further configure this more finely with per-layer configuration described below. In the per-layer configuration (but not globally) one can also use ``'auto'`` precision.
@@ -185,7 +185,7 @@ Under the ``HLSConfig`` heading, these can be set for the ``Model``\ , per ``Lay
        Precision: fixed<16,6>
        ReuseFactor: 1
 
-This configuration use ``fixed<16,6>`` for every variable and a ReuseFactor of 1 throughout.
+This configuration uses ``fixed<16,6>`` for every variable and a ReuseFactor of 1 throughout.
 
 Specify all ``Dense`` layers to use a different precision like this:
 
@@ -200,6 +200,8 @@ Specify all ``Dense`` layers to use a different precision like this:
          Precision: fixed<14,5>
 
 In this case, all variables in any ``Dense`` layers will be represented with ``fixed<14,5>`` while any other layer types will use ``fixed<16,6>``.
+
+The names under ``LayerType`` are the names of the hls4ml layer classes, which can differ from the names in the original model. For example, ``Pooling2D`` covers both ``MaxPooling2D`` and ``AveragePooling2D`` layers, and ``Input`` covers the input layer. The configuration created with ``granularity='type'`` uses these names.
 
 A specific layer can be targeted like this:
 
@@ -218,7 +220,7 @@ A specific layer can be targeted like this:
            ReuseFactor: 12
            Strategy: Resource
 
-In this case, the default model configuration will use ``fixed<16,6>`` and a ``ReuseFactor`` of 16. The layer named ``dense1`` (defined in the user provided model architecture file) will instead use different precision for the ``weight``\ , ``bias``\ , and ``result`` (output) variables, a ``ReuseFactor`` of 12, and the ``Resource`` strategy (while the model default is ``Latency`` strategy.
+In this case, the default model configuration will use ``fixed<16,6>`` and a ``ReuseFactor`` of 16. The layer named ``dense1`` (defined in the user provided model architecture file) will instead use different precision for the ``weight``\ , ``bias``\ , and ``result`` (output) variables, a ``ReuseFactor`` of 12, and the ``Resource`` strategy (while the model default is ``Latency`` strategy).
 
 More than one layer can have a configuration specified, e.g.:
 
@@ -234,6 +236,11 @@ More than one layer can have a configuration specified, e.g.:
           ...
        dense2:
           ...
+
+A setting can be given at more than one level. A value given for a layer name takes priority over a value given for its layer type, which takes priority over a value given for the whole ``Model``. A ``Model`` value applies to every layer that has the setting, unless the layer gets a value for it at another level, so for example ``ConvImplementation`` under ``Model`` applies to all convolution and pooling layers that support it. This includes layers whose default for the setting is different: ``TableSize`` under ``Model`` also sets the table size of ``LayerNormalization`` on Vivado and Vitis, whose default is 4096 rather than the 1024 of the activations. Values that come from the model itself, such as the parallelization factor of an HGQ layer, take priority over ``Model`` values but not over values given for the layer type or name.
+
+.. note::
+    The configurations created with ``granularity='type'`` and ``granularity='name'`` write the default value of each setting into every layer type or layer, for example ``ConvImplementation: LineBuffer`` when the configuration is made for a backend. These entries take priority over a value added later under ``Model``, and with ``granularity='name'`` also over one added under ``LayerType``, so such a value has no effect. Change the setting in the per-type or per-layer entries instead, or remove those entries.
 
 For more information on the optimization parameters and what they mean, you can visit the :doc:`Concepts <../api/concepts>` section.
 
@@ -264,10 +271,10 @@ In your project, the file ``<OutputDir>/firmware/<ProjectName>.cpp`` is your top
 
    nnet::sigmoid<layer4_t, result_t, sigmoid_config5>(layer4_out, layer5_out);
 
-You can see, for the simple 1-layer DNN, the computation (\ ``nnet::dense_latency``\ ) and activation (\ ``nnet::relu``\ /\ ``nnet::sigmoid``\ ) calculation for each layer.  For each layer, it has its own additional configuration parameters, e.g. ``config2``.
+You can see, for the simple 1-layer DNN, the computation (\ ``nnet::dense_latency``\ ) and activation (\ ``nnet::relu``\ /\ ``nnet::sigmoid``\ ) calculation for each layer.  Each layer has its own additional configuration parameters, e.g. ``config2``.
 
 In your project, the file ``<OutputDir>/firmware/parameters.h`` stores all the configuration options for each neural network library.
-An example is `here <https://github.com/hls-fpga-machine-learning/models/blob/master/HLS_projects/KERAS-1layer-hls/firmware/parameters.h>`__. So for example, the detailed configuration options for an example DNN layer is:
+An example is `here <https://github.com/hls-fpga-machine-learning/models/blob/master/HLS_projects/KERAS-1layer-hls/firmware/parameters.h>`__. So for example, the detailed configuration options for an example DNN layer are:
 
 .. code-block:: cpp
 

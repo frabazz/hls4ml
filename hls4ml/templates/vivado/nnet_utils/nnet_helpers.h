@@ -9,6 +9,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <type_traits>
 #include <vector>
 
 namespace nnet {
@@ -37,51 +38,6 @@ template <class T, size_t SIZE> void load_weights_from_txt(T *w, const char *fna
         size_t i = 0;
         while (std::getline(iss, token, ',')) {
             std::istringstream(token) >> w[i];
-            i++;
-        }
-
-        if (SIZE != i) {
-            std::cerr << "ERROR: Expected " << SIZE << " values";
-            std::cerr << " but read only " << i << " values" << std::endl;
-        }
-    }
-}
-
-template <class T, size_t SIZE> void load_compressed_weights_from_txt(T *w, const char *fname) {
-
-    std::string full_path = std::string(WEIGHTS_DIR) + "/" + std::string(fname);
-    std::ifstream infile(full_path.c_str(), std::ios::binary);
-
-    if (infile.fail()) {
-        std::cerr << "ERROR: file " << std::string(fname) << " does not exist" << std::endl;
-        exit(1);
-    }
-
-    std::string line;
-    if (std::getline(infile, line)) {
-        std::istringstream iss(line);
-        std::string token;
-        std::string extra_chars = "} ";
-
-        size_t i = 0;
-        while (std::getline(iss, token, '{')) {
-            if (token.length() == 0) {
-                continue;
-            }
-            for (char c : extra_chars) {
-                token.erase(std::remove(token.begin(), token.end(), c), token.end());
-            }
-            if (token.back() == ',') {
-                token.erase(token.end() - 1);
-            }
-
-            std::replace(token.begin(), token.end(), ',', ' ');
-            std::istringstream structss(token);
-
-            if (!(structss >> w[i].row_index >> w[i].col_index >> w[i].weight)) {
-                std::cerr << "ERROR: Unable to parse file " << std::string(fname);
-                exit(1);
-            }
             i++;
         }
 
@@ -171,13 +127,28 @@ template <class data_T, class save_T> void save_output_array(data_T *data, save_
     }
 }
 
-template <class data_T, class save_T> void save_output_array(hls::stream<data_T> &data, save_T *ptr, size_t layer_size) {
+template <class T, class = void> struct is_nnet_array : std::false_type {};
+template <class T> struct is_nnet_array<T, decltype(void(T::size))> : std::true_type {};
+
+template <class data_T, class save_T>
+typename std::enable_if<is_nnet_array<data_T>::value>::type save_output_array(hls::stream<data_T> &data, save_T *ptr,
+                                                                              size_t layer_size) {
     for (size_t i = 0; i < layer_size / data_T::size; i++) {
         data_T ctype = data.read();
         for (size_t j = 0; j < data_T::size; j++) {
             ptr[i * data_T::size + j] = save_T(ctype[j]);
         }
         data.write(ctype);
+    }
+}
+
+template <class data_T, class save_T>
+typename std::enable_if<!is_nnet_array<data_T>::value>::type save_output_array(hls::stream<data_T> &data, save_T *ptr,
+                                                                               size_t layer_size) {
+    for (size_t i = 0; i < layer_size; i++) {
+        data_T value = data.read();
+        ptr[i] = save_T(value);
+        data.write(value);
     }
 }
 
@@ -235,12 +206,10 @@ template <class data_T> void save_layer_output(hls::stream<data_T> &data, const 
         std::fstream out;
         out.open(filename.str(), std::ios::app);
         assert(out.is_open());
-        for (size_t i = 0; i < layer_size / data_T::size; i++) {
-            data_T ctype = data.read();
-            for (size_t j = 0; j < data_T::size; j++) {
-                out << float(ctype[j]) << " "; // We don't care about precision in text files
-            }
-            data.write(ctype);
+        std::vector<float> values(layer_size);
+        save_output_array<data_T, float>(data, values.data(), layer_size);
+        for (size_t i = 0; i < layer_size; i++) {
+            out << values[i] << " "; // We don't care about precision in text files
         }
         out << std::endl;
         out.close();

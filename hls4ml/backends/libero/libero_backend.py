@@ -36,9 +36,10 @@ class LiberoBackend(FPGABackend):
 
     def _register_flows(self):
         initializers = self._get_layer_initializers()
-        init_flow = register_flow('init_layers', initializers, requires=['optimize'], backend=self.name)
+        init_flow = register_flow('init_layers', initializers, requires=['check_support'], backend=self.name)
 
         libero_types = [
+            'narrow_po2_exponents',
             'libero:transform_types',
             'libero:set_pipeline_style',
         ]

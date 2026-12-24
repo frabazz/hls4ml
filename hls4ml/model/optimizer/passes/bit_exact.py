@@ -34,6 +34,11 @@ from hls4ml.model.layers import (
     Pooling2D,
     Reshape,
     Softmax,
+    SparseActivation,
+    SparseConv2D,
+    SparseFlatten,
+    SparseInputReduce,
+    SparsePooling2D,
     Transpose,
     ZeroPadding1D,
     ZeroPadding2D,
@@ -66,11 +71,12 @@ def get_input_layers(layer: Layer) -> list[Layer]:
     inp_names = layer.inputs
     ret = []
     for name in inp_names:
+        graph_name = name
         if name not in model.graph.keys():  # in stream_io, <name>_cpt\d+ may be used instead of <name>
             matched = rm_cpy.match(name)
             assert matched, f'Layer {layer.name} has input {name} which is not in the model (keys: {model.graph.keys()})'
-            name = matched.group('name')
-        ret.append(model.graph[name])
+            graph_name = matched.group('name')
+        ret.append(model.graph[graph_name])
     return ret
 
 
@@ -200,10 +206,75 @@ def _(layer: Transpose):
 
 
 @_request_kif.register
+def _(layer: SparsePooling2D):
+    """SparsePooling2D has two inputs: features (idx=0) and hash (idx=1).
+    The hash input is an integer side-channel and must not widen the upstream's precision.
+    Return minimum values for the hash input so np.maximum in requested_kif does not
+    override the narrow request from the hash-producer's other downstream consumers (e.g. a FPQ)."""
+    # Default: max precision for the feature input (same as no dispatch)
+    feat_shape = get_input_shapes(layer)[0]
+    feat_kif = _maximum_kif_at_shape(feat_shape)
+    if len(get_input_shapes(layer)) > 1:
+        hash_shape = get_input_shapes(layer)[1]
+        k2 = np.zeros(hash_shape, dtype=np.int16)
+        i2 = np.full(hash_shape, -127, dtype=np.int16)
+        f2 = np.full(hash_shape, -127, dtype=np.int16)
+        return (feat_kif, (k2, i2, f2))
+    return (feat_kif,)
+
+
+@_request_kif.register
+def _(layer: SparseInputReduce):
+    """Propagate the downstream precision request back to the dense model input.
+
+    The output is packed per (sparse pixel, channel); any input pixel may be selected into any
+    slot, so each input position must satisfy the max request over slots (per channel), broadcast
+    across the H*W input grid. Without this the untrusted model input keeps its maximal placeholder
+    precision, which downstream passes then collapse to a degenerate type (e.g. ap_ufixed<1,0>),
+    clamping the real inputs. See also the SparseFlatten dispatch below."""
+    n_chan = layer.attributes['n_chan']
+    n_sparse = layer.attributes['n_sparse']
+    in_shape = get_input_shapes(layer)[0]  # dense model input grid, channel-last
+    k, i, f = requested_kif(layer)
+
+    def to_in(a):
+        per_chan = a.reshape(n_sparse, n_chan).max(axis=0)
+        return np.broadcast_to(per_chan, in_shape).astype(np.int16)
+
+    return ((to_in(k), to_in(i), to_in(f)),)
+
+
+@_request_kif.register
+def _(layer: SparseFlatten):
+    """Map the flattened (dense) request back to the packed sparse input. Each sparse slot can
+    scatter to any spatial position, so its request is the max over positions (per channel). This
+    lets the request reach the SparseInputReduce (and hence the model input) when no quantizer sits
+    between them."""
+    n_chan = layer.attributes['n_chan']
+    n_sparse = layer.attributes['n_sparse']
+    n_pos = layer.attributes['out_height'] * layer.attributes['out_width']
+    k, i, f = requested_kif(layer)
+
+    def to_in(a):
+        per_chan = a.reshape(n_pos, n_chan).max(axis=0)
+        return np.tile(per_chan, n_sparse).astype(np.int16)
+
+    return ((to_in(k), to_in(i), to_in(f)),)
+
+
+@_request_kif.register
 def _(layer: DACombinational):
-    comb = layer.attributes['da_comb_trace']
+    comb = layer.attributes['da_comb_logic']
     k, i, f = comb.inp_kifs
-    return k.astype(np.int16), i.astype(np.int16), f.astype(np.int16)
+    inp_shapes = get_input_shapes(layer)
+    kk, ii, ff = [], [], []
+    bias = 0
+    for shape in inp_shapes:
+        size = prod(shape)
+        kk.append(k[bias : bias + size].reshape(shape).astype(np.int16))
+        ii.append(i[bias : bias + size].reshape(shape).astype(np.int16))
+        ff.append(f[bias : bias + size].reshape(shape).astype(np.int16))
+    return tuple(zip(kk, ii, ff))
 
 
 def requested_kif(layer: Layer) -> KIF_t:
@@ -273,7 +344,7 @@ def _(layer: FixedPointQuantizer):
     _i = np.minimum(i, li)
     _f = np.minimum(f, lf)
 
-    # Compansate for round-up/downs that may need extra bits for representing (ufixed<2,0> -> ufixed<2,1,RND>, 0.75->1.0)
+    # Compensate for round-up/downs that may need extra bits for representing (ufixed<2,0> -> ufixed<2,1,RND>, 0.75->1.0)
     if layer.RND != 'TRN':
         _i += ((lf > f) & (i > li)).astype(np.int16)
     else:
@@ -282,7 +353,7 @@ def _(layer: FixedPointQuantizer):
     if layer.SAT in ('SAT', 'SAT_SM'):
         k, i, f = _k, _i, _f
     else:
-        # Perserve repr boundaries unless overflow never happens
+        # Preserve repr boundaries unless overflow never happens
         mask = (2.0**i - 2.0**-f >= 2.0**li - 2.0**-lf) & (k >= lk)
         i = np.where(mask, _i, i)
         f = np.where(mask, _f, f)
@@ -488,14 +559,42 @@ def _(layer: Conv1D | Conv2D):
     bias = _bias.data if _bias is not None else 0
     k_in, i_in, f_in = get_input_kifs(layer)[0]
     k_in, i_in, f_in = pad_arrs(layer, 0, k_in, i_in, f_in)
-    k_in, i_in, f_in = im2col(kernel.shape, k_in, i_in, f_in)
-    k_in, i_in, f_in = stride_arrs(layer, k_in, i_in, f_in)
-    kernel = kernel.reshape(-1, kernel.shape[-1])
-    qint_in = QIntervalArray.from_kif(k_in, i_in, f_in)
-    qint_out = qint_in @ kernel
-    qint_out = qint_out + bias
-    k, i, f = qint_out.to_kif()
-    return k.astype(np.int16), i, f
+
+    in_per_group = kernel.shape[-2]
+    n_chan = k_in.shape[-1]
+    if in_per_group == n_chan:
+        k_in, i_in, f_in = im2col(kernel.shape, k_in, i_in, f_in)
+        k_in, i_in, f_in = stride_arrs(layer, k_in, i_in, f_in)
+        kernel = kernel.reshape(-1, kernel.shape[-1])
+        qint_in = QIntervalArray.from_kif(k_in, i_in, f_in)
+        qint_out = qint_in @ kernel
+        qint_out = qint_out + bias
+        k, i, f = qint_out.to_kif()
+        return k.astype(np.int16), i, f
+
+    # Grouped/depthwise: process each group as an independent conv over its channel
+    # slice and concatenate along the channel axis.
+    out_chan = kernel.shape[-1]
+    groups = n_chan // in_per_group
+    out_per_group = out_chan // groups
+    k_outs, i_outs, f_outs = [], [], []
+    for g in range(groups):
+        in_sl = slice(g * in_per_group, (g + 1) * in_per_group)
+        out_sl = slice(g * out_per_group, (g + 1) * out_per_group)
+        kernel_g = kernel[..., out_sl]
+        kg, ig, fg = im2col(kernel_g.shape, k_in[..., in_sl], i_in[..., in_sl], f_in[..., in_sl])
+        kg, ig, fg = stride_arrs(layer, kg, ig, fg)
+        qint_in = QIntervalArray.from_kif(kg, ig, fg)
+        qint_out = qint_in @ kernel_g.reshape(-1, out_per_group)
+        qint_out = qint_out + (bias[out_sl] if _bias is not None else 0)
+        k, i, f = qint_out.to_kif()
+        k_outs.append(k)
+        i_outs.append(i)
+        f_outs.append(f)
+    k = np.concatenate(k_outs, axis=-1).astype(np.int16)
+    i = np.concatenate(i_outs, axis=-1)
+    f = np.concatenate(f_outs, axis=-1)
+    return k, i, f
 
 
 @_produce_kif.register(Pooling1D)
@@ -648,14 +747,17 @@ def _(layer: UnaryLUT):
 
 @_produce_kif.register
 def _(layer: DACombinational):
-    from da4ml.trace import FixedVariableArray, comb_trace
+    from alkaid.trace import FVArray, trace
 
-    k_in, i_in, f_in = get_input_kifs(layer)[0]
-    inp = FixedVariableArray.from_kif(k_in, i_in, f_in)
-    out = layer.attributes['da_comb_logic'](inp)
-    comb = comb_trace(inp, out)
+    kifs = [np.array(kif).reshape(3, -1) for kif in get_input_kifs(layer)]
+    kif = np.concatenate(kifs, axis=1)
+    inp = FVArray.from_kif(*kif)
+    out = layer.attributes['da_comb_logic'](inp.ravel())
+    comb = trace(inp, out)
     k, i, f = comb.out_kifs
-    return k.astype(np.int16), i.astype(np.int16), f.astype(np.int16)
+    shape = get_output_shape(layer)
+
+    return (k.astype(np.int16).reshape(shape), i.astype(np.int16).reshape(shape), f.astype(np.int16).reshape(shape))
 
 
 @_produce_kif.register
@@ -677,6 +779,92 @@ def _(layer: Embedding):
     i = np.broadcast_to(np.max(i, axis=0).astype(np.int16), shape)
     f = np.broadcast_to(np.max(f, axis=0).astype(np.int16), shape)
     return k, i, f
+
+
+@_produce_kif.register
+def _(layer: SparseInputReduce):
+    k_in, i_in, f_in = get_input_kifs(layer)[0]
+    n_chan = layer.attributes['n_chan']
+    n_sparse = layer.attributes['n_sparse']
+    k_ch = np.max(k_in.reshape(-1, n_chan), axis=0)
+    i_ch = np.max(i_in.reshape(-1, n_chan), axis=0)
+    f_ch = np.max(f_in.reshape(-1, n_chan), axis=0)
+    return np.tile(k_ch, n_sparse), np.tile(i_ch, n_sparse), np.tile(f_ch, n_sparse)
+
+
+@_produce_kif.register
+def _(layer: SparseConv2D):
+    kernel = layer.attributes['weight'].data
+    _bias = layer.attributes['bias']
+    bias = _bias.data if _bias is not None else 0
+    k_in, i_in, f_in = get_input_kifs(layer)[0]
+
+    n_sparse = layer.attributes['n_sparse']
+    n_chan = layer.attributes['n_chan']
+    n_filt = layer.attributes['n_filt']
+    ks = layer.attributes['kernel_size']
+
+    # Match standard Conv2D precision: each output pixel accumulates ks*ks*n_chan
+    # MAC terms (the kernel window), same as dense conv. The sparse loop iterates
+    # n_sparse input pixels, but only those within the kernel radius contribute;
+    # the rest add 0. So the worst-case accumulation depth is ks*ks*n_chan, not n_sparse.
+    k_ch = np.tile(k_in[:n_chan], ks * ks)
+    i_ch = np.tile(i_in[:n_chan], ks * ks)
+    f_ch = np.tile(f_in[:n_chan], ks * ks)
+    qint_in = QIntervalArray.from_kif(k_ch, i_ch, f_ch)
+
+    kernel_flat = kernel.reshape(-1, n_filt)  # (ks*ks*n_chan, n_filt)
+    qint_out = qint_in @ kernel_flat
+    qint_out = qint_out + bias
+    k, i, f = qint_out.to_kif()
+    return (
+        np.tile(k, n_sparse).astype(np.int16),
+        np.tile(i, n_sparse).astype(np.int16),
+        np.tile(f, n_sparse).astype(np.int16),
+    )
+
+
+@_produce_kif.register
+def _(layer: SparseActivation):
+    k_in, i_in, f_in = get_input_kifs(layer)[0]
+    act = layer.attributes.get('activation', 'relu').lower()
+    if act == 'relu':
+        return np.zeros_like(k_in), i_in, f_in
+    return k_in, i_in, f_in
+
+
+@_produce_kif.register
+def _(layer: SparsePooling2D):
+    k_in, i_in, f_in = get_input_kifs(layer)[0]
+    # Average pooling divides by the pool area, which adds ceil(log2(pool_height * pool_width))
+    # fractional bits (matching standard Pooling2D). Max pooling just selects an input, so the
+    # precision is unchanged.
+    pool_area = layer.attributes['pool_height'] * layer.attributes['pool_width']
+    n_chan = layer.attributes['n_chan']
+    if layer.attributes.get('pool_op', 'avg') == 'max':
+        extra_f = 0
+    else:
+        extra_f = int(np.ceil(np.log2(pool_area)))
+    k_ch = k_in[:n_chan]
+    i_ch = i_in[:n_chan]
+    f_ch = f_in[:n_chan] + extra_f
+    n_sparse = layer.attributes['n_sparse']
+    return (
+        np.tile(k_ch, n_sparse).astype(np.int16),
+        np.tile(i_ch, n_sparse).astype(np.int16),
+        np.tile(f_ch, n_sparse).astype(np.int16),
+    )
+
+
+@_produce_kif.register
+def _(layer: SparseFlatten):
+    k_in, i_in, f_in = get_input_kifs(layer)[0]
+    n_chan = layer.attributes['n_chan']
+    out_h = layer.attributes['out_height']
+    out_w = layer.attributes['out_width']
+    k_ch, i_ch, f_ch = k_in[:n_chan], i_in[:n_chan], f_in[:n_chan]
+    n_out = out_h * out_w
+    return np.tile(k_ch, n_out), np.tile(i_ch, n_out), np.tile(f_ch, n_out)
 
 
 @_produce_kif.register
@@ -959,7 +1147,7 @@ class BitExact(ModelOptimizerPass):
             return False
 
         if self.has_fixed_quantizer(model):
-            # For HGQ-proxy model, no explicit linear layers will be reqired.
+            # For HGQ-proxy model, no explicit linear layers will be required.
             for k in list(model.graph.keys()):
                 v = model.graph[k]
                 if isinstance(v, Activation) and v.attributes.get('activation') == 'linear':
@@ -999,6 +1187,8 @@ def get_output_layers_and_quantizers(
         elif isinstance(_node, (Reshape, Transpose, Concatenate)):
             layers.append(_node)
             get_output_layers_and_quantizers(_node, layers, quantizers)
+        elif isinstance(_node, (SparseInputReduce, SparseConv2D, SparseActivation, SparsePooling2D, SparseFlatten)):
+            layers.append(_node)
         else:
             raise ValueError(f'Layer {node.name} ({node.class_name}) unexpected input layer chain.')
     return layers, quantizers

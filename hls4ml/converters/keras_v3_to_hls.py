@@ -176,21 +176,26 @@ class KerasV3HandlerDispatcher:
     def fallback_handler(
         self, layer: 'keras.layers.Layer', inp_tensors: Sequence['KerasTensor'], out_tensors: Sequence['KerasTensor']
     ):
+        da_error: Exception | None = None
         if self.allow_da_fallback:
             try:
                 ret = self.da_call(layer, inp_tensors, out_tensors)
-                print(f'DA handler used for layer {layer.name}')
+                print(f'DA handler used for layer {layer.name} ({layer.__class__.__module__}.{layer.__class__.__name__}).')
                 return ret
             except KeyError:
                 pass  # missing DA handler
             except ImportError:
-                print('da4ml not installed. Set `allow_da_fallback=False` to disable DA fallback.')
-                pass  # da4ml not installed
+                print('alkaid not installed. Set `allow_da_fallback=False` to disable DA fallback.')
+                pass  # alkaid not installed
+            except Exception as e:
+                da_error = e  # error within alkaid, store to raise if not handled by v2 fallback
         if self.allow_v2_fallback:
             ret = self.v2_call(layer, inp_tensors, out_tensors)
             if ret is not None:
                 print(f'Keras v2 handler used for layer {layer.name}')
                 return ret
+        if da_error is not None:
+            raise da_error
         return None
 
     @requires('da')
@@ -198,8 +203,8 @@ class KerasV3HandlerDispatcher:
         self, layer: 'keras.layers.Layer', inp_tensors: Sequence['KerasTensor'], out_tensors: Sequence['KerasTensor']
     ):
         import keras
-        from da4ml.converter import trace_model
-        from da4ml.trace import FixedVariableArrayInput, comb_trace
+        from alkaid.converter import trace_model
+        from alkaid.trace import FVArrayInput, trace
 
         if len(out_tensors) > 1:
             n_out = len(out_tensors)
@@ -207,10 +212,13 @@ class KerasV3HandlerDispatcher:
             raise ValueError(f'DA combinational requires n_out=1, got {n_out=} for layer {layer.name} ({cls_name}).')
 
         input_shapes: list[list[int]] = [list(t.shape[1:]) for t in inp_tensors]  # type: ignore
-        inp = tuple(FixedVariableArrayInput(tuple(shape)).quantize(1, 32, 32) for shape in input_shapes)
         _model = keras.Model(inp_tensors, out_tensors)
-        inp, out = trace_model(_model, inputs=inp)
-        comb = comb_trace(inp, out)
+        try:
+            inp, out = trace_model(_model)  # When input bw can be determined automatically
+        except (AssertionError, ValueError):
+            inp = tuple(FVArrayInput(tuple(shape)).quantize(1, 32, 32) for shape in input_shapes)
+            inp, out = trace_model(_model, inputs=inp)
+        comb = trace(inp, out)
         input_names = [t.name for t in inp_tensors]
         output_names = [t.name for t in out_tensors]
 
@@ -234,6 +242,8 @@ class KerasV3HandlerDispatcher:
 
         import keras
 
+        from .keras_v2_to_hls import recurrent_layers  # Delayed import to avoid circular import
+
         config = layer.get_config()
         layer_dict = {'config': config, 'class_name': layer.__class__.__name__}
 
@@ -252,6 +262,8 @@ class KerasV3HandlerDispatcher:
         ret = (ret,)
 
         activation = getattr(layer, 'activation', None)
+        if key in recurrent_layers:
+            activation = None  # applied inside the layer
         if activation not in (keras.activations.linear, None):
             assert isinstance(activation, FunctionType), f'Activation function for layer {layer.name} is not a function'
             intermediate_tensor_name = f'{output_names[0]}_activation'

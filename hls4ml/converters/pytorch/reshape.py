@@ -1,6 +1,6 @@
 import numpy as np
 
-from hls4ml.converters.pytorch_to_hls import pytorch_handler
+from hls4ml.converters.pytorch_to_hls import get_call_arg, pytorch_handler
 from hls4ml.converters.utils import parse_data_format
 
 reshape_layers = ['View']
@@ -15,19 +15,20 @@ def parse_reshape_layer(operation, layer_name, input_names, input_shapes, node, 
     layer['name'] = layer_name
     layer['inputs'] = input_names
 
-    layer['target_shape'] = [int(i) for i in node.args[1:]]
+    target_shape = [int(i) for i in node.args[1:]]
+    # The first target dimension is the batch dimension; remove it before deducing a -1 entry,
+    # so that a literal batch size does not enter the deduction
+    target_shape = target_shape[1:]
     # View can have -1 as one as the dimensions,
     # leaving it to us to deduce it from the other dimensions and the overall size
-    if -1 in layer['target_shape']:
+    if -1 in target_shape:
         size = np.prod(input_shapes[0][1:])
-        for i in range(0, len(layer['target_shape'])):
-            if layer['target_shape'][i] == -1:
-                cl = layer['target_shape'][:]
+        for i in range(0, len(target_shape)):
+            if target_shape[i] == -1:
+                cl = target_shape[:]
                 cl.remove(-1)
-                layer['target_shape'][i] = int(size / np.prod(cl))
-
-    # remove the batch dimension
-    layer['target_shape'] = layer['target_shape'][1:]
+                target_shape[i] = int(size / np.prod(cl))
+    layer['target_shape'] = target_shape
 
     output_shape = input_shapes[0][:1] + layer['target_shape']
 
@@ -44,15 +45,15 @@ def parse_squeeze_layer(operation, layer_name, input_names, input_shapes, node, 
     layer['inputs'] = input_names
 
     if len(node.args) > 1 or len(node.kwargs) > 0:  # 'dim' argument is specified
-        output_shape = [i for i in input_shapes[0]]
         squeeze_dim = node.kwargs.get('dim', None)
         if squeeze_dim is None:
             squeeze_dim = node.args[1]
-        if isinstance(squeeze_dim, tuple):
-            for dim in squeeze_dim:
-                del output_shape[dim]
-        else:
-            del output_shape[squeeze_dim]
+        if not isinstance(squeeze_dim, (tuple, list)):
+            squeeze_dim = (squeeze_dim,)
+        rank = len(input_shapes[0])
+        squeeze_dims = {dim % rank for dim in squeeze_dim}
+        # As in PyTorch, a listed dimension is only removed if its size is 1
+        output_shape = [size for i, size in enumerate(input_shapes[0]) if not (i in squeeze_dims and size == 1)]
     else:
         output_shape = [i for i in input_shapes[0] if i != 1]
 
@@ -78,13 +79,44 @@ def parse_unsqueeze_layer(operation, layer_name, input_names, input_shapes, node
         squeeze_dim = node.args[1]
     else:  # Specified as unsqueeze(x, dim=n)
         squeeze_dim = node.kwargs['dim']
-    # insert() will add an element before the index, unsqueeze expects the location
-    index = output_shape.index(output_shape[squeeze_dim])  # + 1
-    output_shape.insert(index, 1)
+    if squeeze_dim < 0:
+        squeeze_dim += len(output_shape) + 1
+    output_shape.insert(squeeze_dim, 1)
 
     layer['target_shape'] = output_shape.copy()
     if layer['target_shape'][0] is None:
         del layer['target_shape'][0]
+
+    return layer, output_shape
+
+
+@pytorch_handler('permute', 'transpose', 'swapaxes', 'swapdims')
+def parse_permute_layer(operation, layer_name, input_names, input_shapes, node, class_object, data_reader, config):
+    assert operation in ['permute', 'transpose', 'swapaxes', 'swapdims']
+
+    layer = {}
+    layer['class_name'] = 'Transpose'
+    layer['name'] = layer_name
+    layer['inputs'] = input_names
+
+    ndim = len(input_shapes[0])
+    if operation == 'permute':
+        dims = node.args[1:] if len(node.args) > 1 else node.kwargs['dims']
+        if len(dims) == 1 and isinstance(dims[0], (tuple, list)):
+            dims = dims[0]
+        perm = [d % ndim for d in dims]
+    else:
+        dim0 = get_call_arg(node, 1, 'axis0' if operation == 'swapaxes' else 'dim0')
+        dim1 = get_call_arg(node, 2, 'axis1' if operation == 'swapaxes' else 'dim1')
+        perm = list(range(ndim))
+        perm[dim0 % ndim], perm[dim1 % ndim] = perm[dim1 % ndim], perm[dim0 % ndim]
+
+    if perm[0] != 0:
+        raise NotImplementedError(f'Layer {layer_name}: {operation} that moves the batch dimension is not supported.')
+
+    # The batch dimension is not part of the hls4ml tensor
+    layer['perm'] = [d - 1 for d in perm[1:]]
+    output_shape = [input_shapes[0][d] for d in perm]
 
     return layer, output_shape
 
@@ -100,20 +132,17 @@ def parse_flatten_layer(operation, layer_name, input_names, input_shapes, node, 
     if node.op == 'call_module':
         start_dim = class_object.start_dim
         end_dim = class_object.end_dim
-        if end_dim + 1 == 0 or end_dim + 1 > len(input_shapes[0]):
-            end_dim = len(input_shapes[0])
-        else:
-            end_dim = end_dim + 1
     else:
-        start_dim = node.args[1]
-        if len(node.args) == 3:
-            end_dim = node.args[2]
-        else:
-            end_dim = -1
-        if end_dim + 1 == 0 or end_dim + 1 > len(input_shapes[0]):
-            end_dim = len(input_shapes[0])
-        else:
-            end_dim = end_dim + 1
+        start_dim = get_call_arg(node, 1, 'start_dim', 0)
+        end_dim = get_call_arg(node, 2, 'end_dim', -1)
+
+    if start_dim % len(input_shapes[0]) == 0:
+        raise NotImplementedError(f'Layer {layer_name}: {operation} over the batch dimension is not supported.')
+
+    if end_dim + 1 == 0 or end_dim + 1 > len(input_shapes[0]):
+        end_dim = len(input_shapes[0])
+    else:
+        end_dim = end_dim + 1
 
     layer['target_shape'] = (
         input_shapes[0][0:start_dim] + [np.prod(input_shapes[0][start_dim:end_dim])] + input_shapes[0][end_dim:]
@@ -132,28 +161,48 @@ def handle_upsample(operation, layer_name, input_names, input_shapes, node, clas
     layer['class_name'] = 'Resize'
     layer['data_format'] = 'channels_first'
 
+    def output_size(in_size, scale_factor, target_size, dim_name):
+        """Computes one output dimension from either the scale factor or the target size."""
+        if scale_factor is not None:
+            return int(in_size * scale_factor)
+        if target_size % in_size != 0:
+            raise NotImplementedError(
+                f'Layer {layer_name}: upsampling from {dim_name} {in_size} to {target_size} '
+                'is not supported (the target size must be an integer multiple of the input size).'
+            )
+        return target_size
+
+    scale_factor = class_object.scale_factor
+    target_size = class_object.size  # set when the layer was constructed with size= instead of scale_factor=
+
     input_shape = parse_data_format(input_shapes[0], 'channels_first')
     if len(input_shape) == 2:
         layer['in_height'] = 1
         layer['in_width'], layer['n_chan'] = input_shape
 
+        if isinstance(target_size, (tuple, list)):
+            target_size = target_size[0]
+
         layer['out_height'] = 1
-        layer['out_width'] = int(layer['in_width'] * class_object.scale_factor)
+        layer['out_width'] = output_size(layer['in_width'], scale_factor, target_size, 'width')
 
         output_shape = [input_shapes[0][0], layer['n_chan'], layer['out_width']]
     elif len(input_shape) == 3:
         layer['in_height'], layer['in_width'], layer['n_chan'] = input_shape
 
-        scale_factor = class_object.scale_factor
         if isinstance(scale_factor, tuple):
             scale_height = scale_factor[0]
             scale_width = scale_factor[1]
         else:
             scale_height = scale_factor
             scale_width = scale_factor
+        if isinstance(target_size, (tuple, list)):
+            target_height, target_width = target_size
+        else:
+            target_height = target_width = target_size
 
-        layer['out_height'] = int(layer['in_height'] * scale_height)
-        layer['out_width'] = int(layer['in_width'] * scale_width)
+        layer['out_height'] = output_size(layer['in_height'], scale_height, target_height, 'height')
+        layer['out_width'] = output_size(layer['in_width'], scale_width, target_width, 'width')
 
         output_shape = [input_shapes[0][0], layer['n_chan'], layer['out_height'], layer['out_width']]
     else:

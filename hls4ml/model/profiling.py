@@ -11,6 +11,8 @@ import seaborn as sb
 
 from hls4ml.model.graph import ModelGraph
 from hls4ml.model.layers import GRU, LSTM, SeparableConv1D, SeparableConv2D
+from hls4ml.model.types import UnspecifiedPrecisionType
+from hls4ml.utils.transpose_utils import to_native_layout
 
 try:
     import keras
@@ -51,10 +53,8 @@ def get_unoptimized_hlsmodel(model):
     while os.path.exists(new_output_dir):
         new_output_dir = uuid.uuid4().hex
 
-    if 'SkipOptimizers' in new_config['HLSConfig']:
-        del new_config['HLSConfig']['SkipOptimizers']
-
-    new_config['HLSConfig']['Optimizers'] = []
+    # Only the flow that turns an ONNX graph into hls4ml layers, so no optimization changes the model
+    new_config['HLSConfig']['Flows'] = ['parse_qonnx']
     new_config['OutputDir'] = new_output_dir
 
     return convert_from_config(new_config), new_output_dir
@@ -211,7 +211,8 @@ def types_hlsmodel(model):
         for iw, weight in enumerate(layer.get_weights()):
             wname = f'{layer.name}/{suffix[iw]}'
             T = weight.type
-            if T.name != 'model':
+            # Before optimization, a type set to 'auto' is not chosen yet and has nothing to show
+            if T.name != 'model' and not isinstance(T.precision, UnspecifiedPrecisionType):
                 W, I, F, S = ap_fixed_WIFS(T.precision)
                 data['layer'].append(wname)
                 data['low'].append(-F)
@@ -230,6 +231,8 @@ def activation_types_hlsmodel(model):
     data['high'].append(I - 1 if S else I)
     for layer in model.get_layers():
         T = layer.get_output_variable().type.precision
+        if isinstance(T, UnspecifiedPrecisionType):
+            continue
         W, I, F, S = ap_fixed_WIFS(T)
         data['layer'].append(layer.name)
         data['low'].append(-F)
@@ -321,13 +324,40 @@ keras_process_layer_map = defaultdict(
 )
 
 
+def _hlsmodel_inputs(model, X):
+    """Arrange test data the way ``ModelGraph.trace`` expects it.
+
+    Args:
+        model (ModelGraph): The model the data is for.
+        X (ndarray, list of ndarray or dict): A single array, a list or tuple holding one array per model
+            input, ordered as ``model.get_input_variables()``, or a dict mapping input names to arrays.
+
+    Returns:
+        ndarray or list of ndarray: A C-contiguous array for a single-input model, a list of them otherwise.
+    """
+    if isinstance(X, dict):
+        input_names = [var.name for var in model.get_input_variables()]
+        missing = [name for name in input_names if name not in X]
+        if missing:
+            raise ValueError(f'No test data for model input(s) {missing}, expected the keys {input_names}')
+        X = [X[name] for name in input_names]
+
+    if isinstance(X, (list, tuple)):
+        X = [np.ascontiguousarray(x) for x in X]
+        if len(X) == 1 and len(model.get_input_variables()) == 1:
+            X = X[0]
+        return X
+
+    return np.ascontiguousarray(X)
+
+
 def activations_hlsmodel(model, X, fmt='summary', plot='boxplot'):
     if fmt == 'longform':
         raise NotImplementedError
     elif fmt == 'summary':
         data = []
 
-    _, trace = model.trace(np.ascontiguousarray(X))
+    _, trace = model.trace(_hlsmodel_inputs(model, X))
 
     if len(trace) == 0:
         raise RuntimeError('ModelGraph must have tracing on for at least 1 layer (this can be set in its config)')
@@ -358,9 +388,9 @@ def weights_keras(model, fmt='longform', plot='boxplot'):
         name = layer.name
         weights, suffix = keras_process_layer_map[type(layer).__name__](layer)
 
-        for i, w in enumerate(weights):
+        for i, weight in enumerate(weights):
             label = f'{name}/{suffix[i]}'
-            w = w.flatten()
+            w = weight.flatten()
             w = abs(w[w != 0])
             n = len(w)
             if n == 0:
@@ -391,12 +421,12 @@ def activations_keras(model, X, fmt='longform', plot='boxplot'):
         # or histogram bin edges and heights
         data = []
     outputs = _get_outputs(
-        [layer for layer in model.layers if not isinstance(layer, keras.layers.InputLayer)], X, model.input
+        [layer for layer in model.layers if not isinstance(layer, keras.layers.InputLayer)], X, model.inputs
     )
     outputs = dict(zip([layer.name for layer in model.layers if not isinstance(layer, keras.layers.InputLayer)], outputs))
-    for layer_name, y in outputs.items():
+    for layer_name, output in outputs.items():
         print(f'   {layer_name}')
-        y = y.flatten()
+        y = output.flatten()
         y = abs(y[y != 0])
         if len(y) == 0:
             print(f'Activations for {layer_name} are only zeros, ignoring.')
@@ -421,20 +451,14 @@ def weights_torch(model, fmt='longform', plot='boxplot'):
 
 
 def activations_torch(model, X, fmt='longform', plot='boxplot'):
-    X = torch.Tensor(X)
     if fmt == 'longform':
         data = {'x': [], 'weight': []}
     elif fmt == 'summary':
         data = []
 
-    partial_model = torch.nn.Sequential
-    layers = []
-    for layer in model.children():
-        lname = layer.__class__.__name__
-        layers.append(layer)
-        pm = partial_model(*layers)
+    for lname, output in get_ymodel_torch(model, X).items():
         print(f'   {lname}')
-        y = pm(X).flatten().detach().numpy()
+        y = output.flatten()
         y = abs(y[y != 0])
         if len(y) == 0:
             print(f'Activations for {lname} are only zeros, ignoring.')
@@ -457,8 +481,11 @@ def numerical(model=None, hls_model=None, X=None, plot='boxplot'):
     Args:
         model (optional): Keras of PyTorch model. Defaults to None.
         hls_model (ModelGraph, optional): The ModelGraph to profile. Defaults to None.
-        X (ndarray, optional): Test data on which to evaluate the model to profile activations.
-            Must be formatted suitably for the ``model.predict(X)``. Defaults to None.
+        X (ndarray, list of ndarray or dict, optional): Test data on which to evaluate the model to profile
+            activations. Must be formatted suitably for the ``model.predict(X)``. For models with
+            multiple inputs, pass a list holding one array per model input, ordered as
+            ``hls_model.get_input_variables()`` (i.e. the order of the inputs of the original model),
+            or a dict mapping input names to arrays. Defaults to None.
         plot (str, optional): The type of plot to produce. Options are: 'boxplot' (default), 'violinplot', 'histogram',
             'FacetGrid'. Defaults to 'boxplot'.
 
@@ -530,7 +557,7 @@ def numerical(model=None, hls_model=None, X=None, plot='boxplot'):
         data = None
         if __keras_profiling_enabled__ and isinstance(model, keras.Model):
             data = activations_keras(model, X, fmt='summary', plot=plot)
-        elif __torch_profiling_enabled__ and isinstance(model, torch.nn.Sequential):
+        elif __torch_profiling_enabled__ and isinstance(model, torch.nn.Module):
             data = activations_torch(model, X, fmt='summary', plot=plot)
 
         if data is not None:
@@ -562,21 +589,24 @@ def numerical(model=None, hls_model=None, X=None, plot='boxplot'):
 # COMPARE OUTPUT IMPLEMENTATION
 #########
 def _is_ignored_layer(layer):
-    """Some layers need to be ingored during inference"""
+    """Some layers need to be ignored during inference"""
     if isinstance(layer, (keras.layers.InputLayer, keras.layers.Dropout)):
         return True
     return False
 
 
 def _get_outputs(layers, X, model_input):
-    """Get outputs of intermediate layers"""
+    """Get outputs of intermediate layers, as a list with one array per layer"""
     partial_models = keras.models.Model(inputs=model_input, outputs=[layer.output for layer in layers])
     y = partial_models.predict(X)
+    # Keras returns a bare array instead of a list when there is only one output
+    if not isinstance(y, (list, tuple)):
+        y = [y]
     return y
 
 
 def get_ymodel_keras(keras_model, X):
-    """Calculate each layer's ouput and put them into a dictionary.
+    """Calculate each layer's output and put them into a dictionary.
 
     Args:
         keras_model (_type_): A keras Model
@@ -584,7 +614,7 @@ def get_ymodel_keras(keras_model, X):
             Must be formatted suitably for the ``model.predict(X)``.
 
     Returns:
-        dict: A dictionary in the form {"layer_name": ouput array of layer}.
+        dict: A dictionary in the form {"layer_name": output array of layer}.
     """
     ymodel = {}
     traced_layers = []
@@ -603,15 +633,64 @@ def get_ymodel_keras(keras_model, X):
         ):
             tmp_activation = layer.activation
             layer.activation = None
-            ymodel.update({layer.name: _get_outputs([layer], X, keras_model.input)})
+            ymodel.update({layer.name: _get_outputs([layer], X, keras_model.inputs)[0]})
             layer.activation = tmp_activation
             name = layer.name + f'_{tmp_activation.__name__}'
         traced_layers.append(layer)
         layer_names.append(name)
-    outputs = _get_outputs(traced_layers, X, keras_model.input)
+    outputs = _get_outputs(traced_layers, X, keras_model.inputs)
     for name, output in zip(layer_names, outputs):
         ymodel[name] = output
     print('Done taking outputs for Keras model.')
+    return ymodel
+
+
+def get_ymodel_torch(torch_model, X):
+    """Calculate the output of each layer of a PyTorch model and put them into a dictionary.
+
+    The model is traced with the same tracer that the PyTorch converter uses, so the keys are
+    the names hls4ml gives the layers and can be compared directly with ``ModelGraph.trace()``.
+    The model is evaluated in eval mode, and its previous mode is restored afterwards.
+
+    Args:
+        torch_model (torch.nn.Module): A PyTorch model.
+        X (ndarray, list of ndarray or dict): Test data on which to evaluate the model. For models with
+            multiple inputs, pass a list holding one array per input of ``forward()``, in order,
+            or a dict mapping the input names of ``forward()`` to arrays.
+
+    Returns:
+        dict: A dictionary in the form {"layer_name": output array of layer}.
+    """
+    from hls4ml.utils.torch import CustomFXTracer
+
+    graph_module = torch.fx.GraphModule(torch_model, CustomFXTracer().trace(torch_model))
+    if isinstance(X, dict):
+        input_names = [node.name for node in graph_module.graph.nodes if node.op == 'placeholder']
+        missing = [name for name in input_names if name not in X]
+        if missing:
+            raise ValueError(f'No test data for model input(s) {missing}, expected the keys {input_names}')
+        X = [X[name] for name in input_names]
+    inputs = X if isinstance(X, (list, tuple)) else [X]
+    ymodel = {}
+
+    class _Recorder(torch.fx.Interpreter):
+        def run_node(self, node):
+            result = super().run_node(node)
+            if node.op in ('call_module', 'call_function', 'call_method') and isinstance(result, torch.Tensor):
+                # Copy: the array shares memory with the tensor, which a later in-place op may change
+                ymodel[node.name] = result.detach().cpu().numpy().copy()
+            return result
+
+    # Restore each submodule's own mode afterwards: train() on the top module would reset them all
+    modes = {module: module.training for module in torch_model.modules()}
+    torch_model.eval()
+    try:
+        with torch.no_grad():
+            _Recorder(graph_module).run(*[torch.as_tensor(np.asarray(x), dtype=torch.float32) for x in inputs])
+    finally:
+        for module, training in modes.items():
+            module.train(training)
+    print('Done taking outputs for PyTorch model.')
     return ymodel
 
 
@@ -676,13 +755,46 @@ def _dist_diff(ymodel, ysim):
     return f
 
 
+def _channels_last_inputs(X):
+    """Move the channel axis of each input with more than two dimensions to the end."""
+
+    def move(x):
+        return np.ascontiguousarray(np.moveaxis(x, 1, -1)) if np.ndim(x) > 2 else x
+
+    if isinstance(X, dict):
+        return {name: move(x) for name, x in X.items()}
+    if isinstance(X, (list, tuple)):
+        return [move(x) for x in X]
+    return move(X)
+
+
+def _native_inputs(hls_model, X):
+    """Reorder test data from source layout to the layout in which ``hls_model`` stores its inputs."""
+    perms = {entry['name']: entry['perm'] for entry in hls_model.get_io_layouts()['inputs']}
+
+    def move(name, x):
+        return to_native_layout(x, perms[name]) if name in perms and np.ndim(x) == len(perms[name]) + 1 else x
+
+    names = [var.name for var in hls_model.get_input_variables()]
+    if isinstance(X, dict):
+        return {name: move(name, x) for name, x in X.items()}
+    if isinstance(X, (list, tuple)):
+        return [move(name, x) for name, x in zip(names, X)]
+    return move(names[0], X)
+
+
 def compare(keras_model, hls_model, X, plot_type='dist_diff'):
     """Compare each layer's output in keras and hls model. Note that the hls_model should not be compiled before using this.
 
     Args:
-        keras_model: Original keras model.
+        keras_model: Original Keras or PyTorch model. The parameter keeps its name for backward
+            compatibility. For PyTorch models, layers that return tuples, such as ``nn.LSTM`` and
+            ``nn.GRU``, are not supported yet.
         hls_model (ModelGraph): Converted ModelGraph, with "Trace:True" in the configuration file.
-        X (ndarray): Input tensor for the model.
+        X (ndarray, list of ndarray or dict): Input tensor for the model. For models with multiple inputs,
+            pass a list holding one array per model input, ordered as
+            ``hls_model.get_input_variables()`` (i.e. the order of the inputs of the original model),
+            or a dict mapping input names to arrays.
         plot_type (str, optional): Different methods to visualize the y_model and y_sim differences.
             Possible options include:
             - 'norm_diff':: square root of the sum of the squares of the differences between each output vectors.
@@ -694,9 +806,35 @@ def compare(keras_model, hls_model, X, plot_type='dist_diff'):
     """
 
     # Take in output from both models
-    # Note that each y is a dictionary with structure {"layer_name": flattened ouput array}
-    ymodel = get_ymodel_keras(keras_model, X)
-    _, ysim = hls_model.trace(X)
+    # Note that each y is a dictionary with structure {"layer_name": flattened output array}
+    X_hls = X
+    is_torch = __torch_profiling_enabled__ and isinstance(keras_model, torch.nn.Module)
+    if is_torch:
+        ymodel = get_ymodel_torch(keras_model, X)
+        if hls_model.tensor_layouts is not None:
+            X_hls = _native_inputs(hls_model, X)
+        # With 'internal', the converted model expects channels-last inputs.
+        elif hls_model.config.config['HLSConfig']['Model'].get('ChannelsLastConversion', 'off') == 'internal':
+            X_hls = _channels_last_inputs(X)
+    else:
+        ymodel = get_ymodel_keras(keras_model, X)
+    _, ysim = hls_model.trace(_hlsmodel_inputs(hls_model, X_hls))
+    if is_torch:
+        # Bring the reference outputs into the order in which hls4ml stores them: the order layout inference
+        # chose for each tensor, or channels-last for layers converted by ChannelsLastConverter. The shape check
+        # is only a sanity check.
+        for name, y in ymodel.items():
+            layer = hls_model.graph.get(name)
+            if name not in ysim or layer is None or y.ndim <= 2:
+                continue
+            if hls_model.tensor_layouts is not None:
+                perm = hls_model.tensor_layouts.get(layer.outputs[0])
+                if perm is not None and len(perm) == y.ndim - 1:
+                    ymodel[name] = to_native_layout(y, perm)
+            elif layer.get_attr('data_format') == 'channels_last':
+                moved = np.moveaxis(y, 1, -1)
+                if moved.shape[1:] == np.shape(ysim[name])[1:]:
+                    ymodel[name] = moved
 
     print('Plotting difference...')
     f = plt.figure()

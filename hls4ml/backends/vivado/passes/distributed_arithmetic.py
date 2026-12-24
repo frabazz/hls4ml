@@ -15,6 +15,9 @@ from hls4ml.utils.dependency import requires
 if typing.TYPE_CHECKING:
     from hls4ml.model import ModelGraph
 
+# Backends that use the Vivado or Vitis HLS code of the kernels
+_vitis_flavor_backends = ('vivado', 'vitis', 'vivadoaccelerator', 'coyote', 'vitisunified')
+
 
 def add_kernel_wrapper(index: int, n_in: int, n_out: int):
     wrapper = f"""template <typename inp_t, typename out_t, typename DUMMY> struct dense_da_wrapper_{index} {{
@@ -64,7 +67,6 @@ def _(node: Dense):
 @get_kernel_inp_kif.register(Conv1D)
 @get_kernel_inp_kif.register(Conv2D)
 def _(layer: Conv1D | Conv2D):
-    assert layer.attributes['data_format'] == 'channels_last', 'Only channels_last format is supported'
     kernel = layer.attributes['weight'].data
     k_in, i_in, f_in = _get_input_kif(layer)
     k_in, i_in, f_in = pad_arrs(layer, 0, k_in, i_in, f_in)
@@ -82,7 +84,7 @@ def _(layer: Conv1D | Conv2D):
 def _(node: EinsumDense):
     inp_tpose_idx = node.attributes['inp_tpose_idxs']
     L = node.attributes['n_free_data']
-    I = node.attributes['n_inplace']  # noqa: E741
+    I = node.attributes['n_inplace']
     C = node.attributes['n_contract']
 
     k, i, f = _get_input_kif(node)
@@ -99,24 +101,14 @@ class DistributedArithmeticCodegen(OptimizerPass):
             return False
         if 'da_codegen' in node.attributes:
             return False
-        supported = (Dense, Conv1D, Conv2D)
         # EinsumDense support is standalone as it requires additional configuration
-        # RNN and depthwise conv families are not supported for now
-        if not isinstance(node, supported):
-            if isinstance(node, EinsumDense):
-                return False
-            raise Exception(f'Layer {node.name} of type {node.__class__.__name__} is not supported by DA optimizer.')
-
-        rf = node.get_attr('reuse_factor', 1)
-        if rf != 1:
-            raise Exception(f'Layer {node.name} has rf = {rf} != 1, but has strategy = DA.')
-
-        return True
+        return isinstance(node, (Dense, Conv1D, Conv2D))
 
     @requires('da')
     def transform(self, model: 'ModelGraph', node: Layer):
-        from da4ml.codegen.hls import hls_logic_and_bridge_gen
-        from da4ml.trace import FixedVariableArray, HWConfig, comb_trace
+        from alkaid.cmvm import solver_options_t
+        from alkaid.codegen.hls import hls_logic_and_bridge_gen
+        from alkaid.trace import FVArray, trace
 
         kernel: np.ndarray = node.attributes['weight'].data
         kernel = kernel.reshape(-1, kernel.shape[-1])
@@ -125,23 +117,25 @@ class DistributedArithmeticCodegen(OptimizerPass):
 
         k, i, f = get_kernel_inp_kif(node)
         hard_dc = int(os.environ.get('DA_HARD_DC', 2))
-        options = {'hard_dc': hard_dc, 'search_all_decompose_dc': True}
-        inp = FixedVariableArray.from_kif(k, i, f, HWConfig(1, -1, -1), solver_options=options)
+        options: solver_options_t = {'hard_dc': hard_dc, 'search_all_decompose_dc': True}
+        inp = FVArray.from_kif(k, i, f, solver_options=options)
         out = inp @ kernel
         if node.attributes['bias'] is not None:
             bias = node.attributes['bias'].data.ravel()
             assert len(bias) == n_out
             out += bias
-        sol = comb_trace(inp, out)
-        node.attributes['da_kernel_cost'] = sol.cost
-
-        backend = model.config.get_config_value('Backend').lower()
-        assert backend in ('vitis', 'vivado')
+        backend = model.config.get_config_value('Backend')
+        if backend.lower() not in _vitis_flavor_backends:
+            raise NotImplementedError(
+                f'The {backend} backend does not support the distributed arithmetic strategy (layer {node.name})'
+            )
+        comb = trace(inp, out)
+        node.attributes['da_kernel_cost'] = comb.cost
         flavor = 'vitis'
 
         pragmas = ['#pragma HLS INLINE'] if flavor == 'vitis' else None
 
-        fn_str, _ = hls_logic_and_bridge_gen(sol, fn_name, flavor, pragmas=pragmas, print_latency=True)
+        fn_str, _ = hls_logic_and_bridge_gen(comb, fn_name, flavor, pragmas=pragmas, print_latency=True)
 
         io_type = node.model.config.get_config_value('IOType')
         if io_type != 'io_parallel':
@@ -173,7 +167,7 @@ class FuseQuantizerIntoDALayers(OptimizerPass):
     def transform(self, model: 'ModelGraph', node: FixedPointQuantizer):
         for out_layer in get_output_layers(node):
             k, i, f = get_kernel_inp_kif(out_layer)
-            B, I = i + f + k, i + k  # noqa: E741
+            B, I = i + f + k, i + k
 
             quantization_lines, replaces = [], []
             for i, (_k, _B, _I) in enumerate(zip(k, B, I)):
@@ -238,7 +232,7 @@ class DALatencyDenseTemplate(OptimizerPass):
             node.attributes['function_cpp'] = function_cpp
             node.attributes['include_header'] = ['nnet_utils/nnet_da_wrappers.h']
 
-        # avoid output weights and bias; alternatie entry point does not use them
+        # avoid output weights and bias; alternative entry point does not use them
         del node.attributes['weight_data']
         del node.attributes['bias_data']
         del node.attributes['weight']
@@ -281,16 +275,12 @@ class DALatencyConvTemplate(OptimizerPass):
             'PointwiseConv2D',
         ):
             return False
-        if node.get_attr('implementation') != 'linebuffer':
+        if node.get_attr('conv_implementation') != 'LineBuffer':
             return False
         io_type = node.model.config.get_config_value('IOType')
         return io_type == 'io_parallel'
 
     def transform(self, model: 'ModelGraph', node: Layer):
-        fmt = node.get_attr('data_format')
-        assert fmt == 'channels_last', (
-            f'At layer {node.name}, data_format must be "channels_last" for DA optimization. Got {fmt}.'
-        )
         inp_t: str = node.get_input_variable().type.name
         out_t: str = node.get_output_variable().type.name
         inp_name: str = node.get_input_variable().name
@@ -328,7 +318,7 @@ class DALatencyConvTemplate(OptimizerPass):
         ]
         node.attributes['include_header'] = include_headers
 
-        # avoid output weights and bias; alternatie entry point does not use them
+        # avoid output weights and bias; alternative entry point does not use them
         del node.attributes['weight_data']
         del node.attributes['bias_data']
         del node.attributes['weight']
@@ -361,8 +351,9 @@ class DistributedArithmeticEinsumCodegen(OptimizerPass):
 
     @requires('da')
     def transform(self, model: 'ModelGraph', node: Layer):
-        from da4ml.codegen.hls import hls_logic_and_bridge_gen
-        from da4ml.trace import FixedVariableArray, HWConfig, comb_trace
+        from alkaid.cmvm import solver_options_t
+        from alkaid.codegen.hls import hls_logic_and_bridge_gen
+        from alkaid.trace import FVArray, trace
 
         kernel: np.ndarray = node.attributes['weight'].data
         I, C, L_ker = kernel.shape
@@ -372,8 +363,11 @@ class DistributedArithmeticEinsumCodegen(OptimizerPass):
         fn_strs = []
         fn_calls = []
 
-        backend = model.config.get_config_value('Backend').lower()
-        assert backend in ('vitis', 'vivado')
+        backend = model.config.get_config_value('Backend')
+        if backend.lower() not in _vitis_flavor_backends:
+            raise NotImplementedError(
+                f'The {backend} backend does not support the distributed arithmetic strategy (layer {node.name})'
+            )
         flavor = 'vitis'
 
         node.attributes['da_kernel_cost'] = 0.0
@@ -382,15 +376,15 @@ class DistributedArithmeticEinsumCodegen(OptimizerPass):
             _k, _i, _f = (v[i] for v in inp_kifs)
             fn_name = f'einsum_{node.index}_da_{i}_of_{I}'
             hard_dc = int(os.environ.get('DA_HARD_DC', 2))
-            options = {'hard_dc': hard_dc, 'search_all_decompose_dc': True}
-            inp = FixedVariableArray.from_kif(_k, _i, _f, HWConfig(1, -1, -1), solver_options=options)
+            options: solver_options_t = {'hard_dc': hard_dc, 'search_all_decompose_dc': True}
+            inp = FVArray.from_kif(_k, _i, _f, solver_options=options)
             out = inp @ kernel[i]
-            sol = comb_trace(inp, out)
+            comb = trace(inp, out)
 
-            node.attributes['da_kernel_cost'] += sol.cost
+            node.attributes['da_kernel_cost'] += comb.cost
 
             pragmas = ['#pragma HLS INLINE'] if flavor == 'vitis' else None
-            fn_str, _ = hls_logic_and_bridge_gen(sol, fn_name, flavor, pragmas=pragmas, print_latency=True)
+            fn_str, _ = hls_logic_and_bridge_gen(comb, fn_name, flavor, pragmas=pragmas, print_latency=True)
 
             fn_strs.append(fn_str)
             fn_call = f'{fn_name}(&inp_tpose[({i} * {L_data} + l0) * {C}], &out_tpose[({i} * {L_data} + l0) * {L_ker}]);'
@@ -415,45 +409,71 @@ class DACombinationalTemplate(OptimizerPass):
         return isinstance(node, DACombinational)
 
     def transform(self, model: 'ModelGraph', node: DACombinational):
-        from da4ml.codegen.hls import hls_logic_and_bridge_gen
-        from da4ml.trace import FixedVariableArrayInput, comb_trace
-
-        io_type = model.config.get_config_value('IOType')
-        if io_type != 'io_parallel':
-            original_type = node.attributes['original_type']
-            raise ValueError(f'DACombinational layer (from {original_type}) only supports io_parallel.')
+        from alkaid.codegen.hls import hls_logic_and_bridge_gen
+        from alkaid.codegen.hls.hls_codegen import get_io_types
+        from alkaid.trace import FVArrayInput, trace
 
         if not node.attributes.get('bit_exact_transformed', False):
             inp_p: FixedPrecisionType = node.get_input_variable().type.precision
             B, I, s = inp_p.width, inp_p.integer, inp_p.signed
             i, f = I - s, B - I
             comb = node.attributes['da_comb_logic']
-            inp = FixedVariableArrayInput(comb.shape[0]).quantize(s, i, f)
+            inp = FVArrayInput(comb.shape[0]).quantize(s, i, f)
             out = comb(inp)
-            comb = comb_trace(inp, out)
+            comb = trace(inp, out)
             node.attributes['da_comb_logic'] = comb
 
         comb = node.attributes['da_comb_logic']
+        backend = model.config.get_config_value('Backend')
+        node.attributes['da_comb_logic'] = comb
 
-        backend = model.config.get_config_value('Backend').lower()
-        if backend in ('vitis', 'vivado'):
+        if backend.lower() in _vitis_flavor_backends:
             flavor = 'vitis'
-        elif backend == 'oneapi':
-            flavor = 'oneapi'
+        elif backend.lower() == 'altera':
+            flavor = 'altera'
         else:
-            raise ValueError(f'Unsupported backend {backend} for DACombinational layer.')
+            raise NotImplementedError(f'The {backend} backend does not support DACombinational layers (layer {node.name})')
 
         fn_name = f'da_comblogic_{node.index}'
-        comb_logic, _ = hls_logic_and_bridge_gen(
-            comb, fn_name, flavor=flavor, pragmas=['#pragma HLS INLINE'], print_latency=True
-        )
+
+        out_t: str = node.get_output_variable().type.name
+        inp_vars = [node.get_input_variable(name) for name in node.inputs]
+        inp_name: str = ', '.join(var.name for var in inp_vars)
+        out_name: str = node.get_output_variable().name
         namespace = model.config.get_writer_config().get('Namespace', None) or 'nnet'
 
-        inp_t: str = node.get_input_variable().type.name
-        out_t: str = node.get_output_variable().type.name
-        inp_name: str = node.get_input_variable().name
-        out_name: str = node.get_output_variable().name
+        inp_names = node.inputs
+        inp_types = [var.type.name for var in inp_vars]
+        inp_ts = ', '.join(inp_types)
 
-        fn_cpp = f'{namespace}::{fn_name}<{inp_t}, {out_t}>({inp_name}, {out_name});'
+        fn_name_internal = f'{fn_name}_internal' if len(inp_names) > 1 else fn_name
+        _name = fn_name_internal if len(inp_names) > 1 else fn_name
+        comb_logic, _ = hls_logic_and_bridge_gen(
+            comb, _name, flavor=flavor, pragmas=['#pragma HLS INLINE'], print_latency=True
+        )
+
+        # When there's multiple inputs, make a wrapper doing the concatenation and rename the original fn.
+        if len(inp_names) > 1:
+            inp_sizes = [prod(var.shape) for var in inp_vars]
+            template_args = ', '.join(f'typename inp{i}_t' for i in range(len(inp_names))) + ', typename out_t'
+            fn_args = ', '.join(f'inp{i}_t inp{i}[{s}]' for i, s in enumerate(inp_sizes)) + f', out_t out[{comb.shape[1]}]'
+            _inp_t_str = get_io_types(comb, 'vitis')[0]
+            forloop = """for (size_t i = {n}; i < {m}; i++) {{
+        inp_buf[i] = inp{i}[i-{n}];}}
+        #pragma HLS UNROLL"""
+            N = [0] + np.cumsum(inp_sizes).tolist()
+            forloops = '\n    '.join(forloop.format(i=i, n=N[i], m=N[i + 1]) for i in range(len(inp_names)))
+            wrapper_fn = f"""template <{template_args}>
+void {fn_name}({fn_args}) {{
+    {_inp_t_str} inp_buf[{comb.shape[0]}];
+    #pragma HLS INLINE
+
+    {forloops}
+
+    {fn_name_internal}<{_inp_t_str}, out_t>(inp_buf, out);
+    }}"""
+            comb_logic = comb_logic + '\n\n' + wrapper_fn
+
+        fn_cpp = f'{namespace}::{fn_name}<{inp_ts}, {out_t}>({inp_name}, {out_name});'
         node.attributes['da_codegen'] = Source(comb_logic)
         node.attributes['function_cpp'] = fn_cpp

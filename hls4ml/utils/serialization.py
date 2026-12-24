@@ -59,12 +59,15 @@ def serialize_model(model, file_path):
         with open(config_path, 'w') as config_file:
             json.dump(config_dict, config_file, indent=4)
 
-        if config_dict.get('InputData', None) is not None:
-            tb_data_src_path = Path(config_dict['InputData'])
+        model_config = config_dict['config']
+
+        if model_config.get('InputData') is not None:
+            tb_data_src_path = Path(model_config['InputData'])
             tb_data_dst_path = dest_path / ('input_data_tb' + tb_data_src_path.suffix)
             tb_data_dst_path.write_bytes(tb_data_src_path.read_bytes())
-        if config_dict.get('OutputPredictions', None) is not None:
-            tb_data_src_path = Path(config_dict['OutputPredictions'])
+
+        if model_config.get('OutputPredictions') is not None:
+            tb_data_src_path = Path(model_config['OutputPredictions'])
             tb_data_dst_path = dest_path / ('output_data_tb' + tb_data_src_path.suffix)
             tb_data_dst_path.write_bytes(tb_data_src_path.read_bytes())
 
@@ -95,6 +98,24 @@ def serialize_model(model, file_path):
             os.remove(tar_path)
         with tarfile.open(tar_path, mode='w:gz') as archive:
             archive.add(dest_path, recursive=True, arcname='')
+
+
+def _safe_extract_tar(archive, dest):
+    """Safely extract tar archive members into dest, blocking path traversal."""
+    if hasattr(tarfile, 'data_filter'):
+        archive.extractall(dest, filter='data')
+        return
+    dest_path = Path(dest).resolve()
+    members = archive.getmembers()
+    for member in members:
+        if member.issym() or member.islnk() or member.isdev():
+            raise ValueError(f'Refusing to extract special tar member: {member.name}')
+        target = (dest_path / member.name).resolve()
+        try:
+            target.relative_to(dest_path)
+        except ValueError as exc:
+            raise ValueError(f'Tar member escapes destination directory: {member.name}') from exc
+    archive.extractall(dest, members=members)
 
 
 def deserialize_model(file_path, output_dir=None):
@@ -133,7 +154,7 @@ def deserialize_model(file_path, output_dir=None):
         output_dir = Path(output_dir)
     with tempfile.TemporaryDirectory(prefix='hls4ml_model_') as tmpdir:
         with tarfile.open(file_path, mode='r:gz') as archive:
-            archive.extractall(tmpdir)  # TODO For safety, we should only extract relevant files
+            _safe_extract_tar(archive, tmpdir)
 
         src_path = Path(tmpdir)
 
@@ -186,18 +207,40 @@ def _serialize_array_attrs(attr_dict, layer_name, dest_dir):
     for attr_name, attr_val in attr_dict.items():
         if isinstance(attr_val, dict):
             _serialize_array_attrs(attr_val, layer_name, dest_dir)
-        if isinstance(attr_val, np.ndarray):
+        if isinstance(attr_val, (np.ndarray, list, tuple)):
             # arr_name ensures a nicer name for the data of weight variables and avoids name-clashing
             arr_name = layer_name
             if 'name' in attr_dict and attr_dict['name'] != layer_name:
                 arr_name += '_' + attr_dict['name']
             arr_name += '_' + attr_name
-            serialized_name = _serialize_ndarray(attr_val, arr_name, dest_dir)
-            attr_dict[attr_name] = serialized_name
+            if isinstance(attr_val, np.ndarray):
+                attr_dict[attr_name] = _serialize_ndarray(attr_val, arr_name, dest_dir)
+            else:
+                attr_dict[attr_name] = _serialize_sequence(attr_val, arr_name, layer_name, dest_dir)
         if isinstance(attr_val, np.integer):
             attr_dict[attr_name] = int(attr_val)
         if isinstance(attr_val, np.floating):
             attr_dict[attr_name] = float(attr_val)
+
+
+def _serialize_sequence(seq, name_prefix, layer_name, dest_dir):
+    serialized = []
+    for idx, item in enumerate(seq):
+        val = item
+        if isinstance(val, dict):
+            _serialize_array_attrs(val, name_prefix + '_' + str(idx), dest_dir)
+        if isinstance(val, np.ndarray):
+            val = _serialize_ndarray(val, name_prefix + '_' + str(idx), dest_dir)
+        elif isinstance(val, (list, tuple)):
+            val = _serialize_sequence(val, name_prefix + '_' + str(idx), layer_name, dest_dir)
+        if isinstance(val, np.integer):
+            val = int(val)
+        if isinstance(val, np.floating):
+            val = float(val)
+        serialized.append(val)
+    # Tuples are kept as tuples here, but json.dump flattens them into JSON arrays, so they come back as lists
+    # after deserialization. Callers cast back to tuples where it matters, so _deserialize_sequence returns lists.
+    return tuple(serialized) if isinstance(seq, tuple) else serialized
 
 
 def _serialize_ndarray(arr, name_prefix, dest_dir):
@@ -224,6 +267,22 @@ def _deserialize_array_attrs(src_dir, attr_dict):
         if isinstance(attr_val, str) and attr_val.startswith('@ndarray:'):
             arr = _deserialize_ndarray(src_dir, attr_val)
             attr_dict[attr_name] = arr
+        if isinstance(attr_val, list):
+            attr_dict[attr_name] = _deserialize_sequence(src_dir, attr_val)
+
+
+def _deserialize_sequence(src_dir, seq):
+    deserialized = []
+    for item in seq:
+        val = item
+        if isinstance(val, dict):
+            _deserialize_array_attrs(src_dir, val)
+        if isinstance(val, str) and val.startswith('@ndarray:'):
+            val = _deserialize_ndarray(src_dir, val)
+        elif isinstance(val, list):
+            val = _deserialize_sequence(src_dir, val)
+        deserialized.append(val)
+    return deserialized
 
 
 def _deserialize_ndarray(src_dir, arr_name):
@@ -259,17 +318,17 @@ def _deserialize_type(full_class_name, state):
 
 
 def _reapply_type_conversion_flow(model):
-    def _find_transform_types_opt(model):
-        transform_type_opt = None
+    def _find_applied_opt(model, opt_name):
         for flow_run in model._applied_flows:
             for applied_opts in flow_run.values():
                 for opt in applied_opts:
-                    if 'transform_types' in opt:
-                        transform_type_opt = opt
-                        return transform_type_opt
+                    if opt_name in opt:
+                        return opt
 
-        return transform_type_opt
+        return None
 
-    transform_type_opt = _find_transform_types_opt(model)
-    if transform_type_opt is not None:
-        optimize_model(model, [transform_type_opt])
+    # The storage of the weights is not saved, so external parameters have to be registered again as well
+    for opt_name in ['transform_types', 'register_external_parameters']:
+        opt = _find_applied_opt(model, opt_name)
+        if opt is not None:
+            optimize_model(model, [opt])
